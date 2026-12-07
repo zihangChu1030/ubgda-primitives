@@ -51,7 +51,7 @@ index 8f623df..ddc58b7 100644
  	jfs->sq.pi_type = cfg_ex->pi_type;
  	jfs->jfs_type = (uint32_t)cfg_ex->jetty_type;
  	jfs->sq.db.id = cfg_ex->id;
-@@ -1133,7 +1136,132 @@ static int udma_u_query_ae_aux_info(urma_context_t *ctx, urma_user_ctl_in_t *in,
+@@ -1133,7 +1136,139 @@ static int udma_u_query_ae_aux_info(urma_context_t *ctx, urma_user_ctl_in_t *in,
  	return ret;
  }
  
@@ -132,6 +132,8 @@ index 8f623df..ddc58b7 100644
 +        o.jfs_id=jfs->jfs_id.id; o.jfc_id=jfc->jfc_id.id;
 +        o.cpu_db=(uintptr_t)s->sq.db.addr+UDMA_DOORBELL_OFFSET;
 +        o.cq_record=(uintptr_t)c->sw_db;
++        o.db_map_base=(uintptr_t)s->sq.db.addr;
++        o.db_map_bytes=uc->page_size;
 +        goto done;
 +    }
 +    jfs=(urma_jfs_t *)(uintptr_t)r.jfs; jfc=(urma_jfc_t *)(uintptr_t)r.jfc;
@@ -162,6 +164,11 @@ index 8f623df..ddc58b7 100644
 +        s->sq.pi=r.pi;
 +        UDMA_TO_DEVICE_BARRIER();
 +        udma_update_sq_db(&s->sq); /* ordinary 32-bit CPU MMIO; never DWQE */
++    } else if (r.action==GPUQ_RECONCILE) {
++        /* After GPU-observed completions only: synchronize shadow PI, no MMIO. */
++        uint32_t count=r.pi-s->sq.pi;
++        if (s->sq.pi!=s->sq.ci || count>=s->sq.baseblk_cnt) return EINVAL;
++        s->sq.pi=r.pi;
 +    } else if (r.action==GPUQ_ACK) {
 +        uint32_t count=r.ci-c->cq.ci;
 +        if (!count || count!=s->sq.pi-s->sq.ci || r.pi!=s->sq.pi) return EINVAL;
@@ -240,7 +247,7 @@ diff --git a/src/urma/hw/udma/include/udma_gpu_queue_api.h b/src/urma/hw/udma/in
 new file mode 100644
 --- /dev/null
 +++ b/src/urma/hw/udma/include/udma_gpu_queue_api.h
-@@ -0,0 +1,21 @@
+@@ -0,0 +1,22 @@
 +/* SPDX-License-Identifier: MIT */
 +#ifndef UDMA_GPU_QUEUE_API_H
 +#define UDMA_GPU_QUEUE_API_H
@@ -250,7 +257,7 @@ new file mode 100644
 +/* Private opcode, pinned to the bundled provider patch. */
 +#define GPUQ_CTL 14u
 +enum gpuq_action { GPUQ_QUERY=0, GPUQ_CREATE, GPUQ_GOLDEN, GPUQ_RING,
-+                   GPUQ_ACK, GPUQ_DESTROY };
++                   GPUQ_ACK, GPUQ_DESTROY, GPUQ_RECONCILE };
 +struct gpuq_request {
 +    uint32_t abi, action;
 +    uint64_t sq_va, cq_va, jfs, jfc, wr;
@@ -258,7 +265,8 @@ new file mode 100644
 +};
 +struct gpuq_response {
 +    uint32_t abi, depth, jfs_id, jfc_id;
-+    uint64_t jfs, jfc, cpu_db, cq_record;
++    uint64_t jfs, jfc, cpu_db, cq_record, db_map_base;
++    uint32_t db_map_bytes;
 +    uint32_t golden[16];
 +};
 +#endif

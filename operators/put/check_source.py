@@ -11,4 +11,10 @@ gpu=(d/"gpu_queue_backend.cu").read_text()
 assert "mcHostRegister" not in gpu and "IoMemory" not in gpu
 assert "poll_kernel" in gpu and "__threadfence_system" in gpu
 assert "GPUQ_CTL 14u" in (d/"gpu_queue_api.h").read_text()
+gpup=(d/"gpu_put_backend.cu").read_text()
+assert "mcHostRegisterIoMemory" in gpup and "mcHostGetDevicePointer" in gpup
+assert "put_kernel" in gpup and "gpup_put_one" in gpup
+assert "*ctx->db = pi + 1u" in (d/"gpu_put_device.cuh").read_text()
+host=(d/"gpu_put_probe.c").read_text()
+assert "GPUQ_RING" not in host and "GPUQ_RECONCILE" in host
 print("PASS_SOURCE_INTEGRITY; target compilation and hardware remain separate")

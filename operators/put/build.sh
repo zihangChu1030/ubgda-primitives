@@ -15,6 +15,7 @@ case "$mode" in
  host)
   make -j1 host UMDK_ROOT="$probe_root/UMDK_Metax"
   ldd ./gpu_queue_probe | tee build_host_libraries.log
+  ldd ./gpu_put_probe | tee -a build_host_libraries.log
   if grep -q "not found" build_host_libraries.log; then exit 2; fi
   ;;
  backend)
@@ -28,6 +29,7 @@ case "$mode" in
    GPU_CPPFLAGS="-I$CUCC_PATH/include -I$MACA_PATH/include" \
    GPU_LDFLAGS="-L$MACA_PATH/lib -L$MACA_PATH/lib64 -lmcruntime"
   ldd ./libgpu_queue_backend.so | tee build_backend_libraries.log
+  ldd ./libgpu_put_backend.so | tee -a build_backend_libraries.log
   if grep -q "not found" build_backend_libraries.log; then exit 2; fi
   ;;
  provider)

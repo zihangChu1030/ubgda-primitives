@@ -7,7 +7,7 @@
 /* Private opcode, pinned to the bundled provider patch. */
 #define GPUQ_CTL 14u
 enum gpuq_action { GPUQ_QUERY=0, GPUQ_CREATE, GPUQ_GOLDEN, GPUQ_RING,
-                   GPUQ_ACK, GPUQ_DESTROY };
+                   GPUQ_ACK, GPUQ_DESTROY, GPUQ_RECONCILE };
 struct gpuq_request {
     uint32_t abi, action;
     uint64_t sq_va, cq_va, jfs, jfc, wr;
@@ -15,7 +15,8 @@ struct gpuq_request {
 };
 struct gpuq_response {
     uint32_t abi, depth, jfs_id, jfc_id;
-    uint64_t jfs, jfc, cpu_db, cq_record;
+    uint64_t jfs, jfc, cpu_db, cq_record, db_map_base;
+    uint32_t db_map_bytes;
     uint32_t golden[16];
 };
 #endif

@@ -25,13 +25,16 @@ PT_SRCS := perftest_parameters.c perftest_communication.c perftest_resources.c \
            perftest_gdrcopy_loader.c
 PT_OBJS := $(addprefix build/,$(PT_SRCS:.c=.o))
 .PHONY: all backend host check-source test
-all: gpu_queue_probe backend
+all: gpu_queue_probe gpu_put_probe backend
 
-test: test_codec
+test: test_codec test_put_codec
 	./test_codec
+	./test_put_codec
 test_codec: test_codec.cpp queue_codec.h
 	$(CXX) -std=c++14 -Wall -Wextra -Werror -O2 $< -o $@
-host: gpu_queue_probe
+test_put_codec: test_put_codec.cpp gpu_put_codec.h queue_codec.h
+	$(CXX) -std=c++14 -Wall -Wextra -Werror -O2 $< -o $@
+host: gpu_queue_probe gpu_put_probe
 build:
 	mkdir -p build
 build/%.o: $(PT)/%.c | build
@@ -40,8 +43,13 @@ build/gpu_queue_probe.o: gpu_queue_probe.c gpu_backend_api.h gpu_queue_api.h que
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
 gpu_queue_probe: build/gpu_queue_probe.o $(PT_OBJS)
 	$(CC) $(CFLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@
-# MACA backend does not register or write MMIO.
+build/gpu_put_probe.o: gpu_put_probe.c gpu_put_backend_api.h gpu_put_codec.h gpu_queue_api.h queue_codec.h | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
+gpu_put_probe: build/gpu_put_probe.o $(PT_OBJS)
+	$(CC) $(CFLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@
+# The original backend remains CPU-doorbell only; the put backend imports MMIO.
 backend:
 	$(GPUC) $(GPUFLAGS) $(GPU_CPPFLAGS) -shared -Xcompiler -fPIC gpu_queue_backend.cu $(GPU_LDFLAGS) -o libgpu_queue_backend.so
+	$(GPUC) $(GPUFLAGS) $(GPU_CPPFLAGS) -shared -Xcompiler -fPIC gpu_put_backend.cu $(GPU_LDFLAGS) -o libgpu_put_backend.so
 check-source:
 	python3 check_source.py
