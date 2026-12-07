@@ -10,7 +10,7 @@
 
 ## 当前 put 实验
 
-阅读 [`operators/put/README.md`](operators/put/README.md) 了解显存队列 + CPU 门铃基线；在 `feat/put` 上再阅读 [`operators/put/PUT_PROBE.md`](operators/put/PUT_PROBE.md) 了解 GPU 发起的 put 验证顺序。
+阅读 [`operators/put/README.md`](operators/put/README.md) 了解显存队列 + CPU 门铃基线；切换到 `feat/put` 后，阅读 [GPU put 穿刺说明](https://github.com/zihangChu1030/ubgda-primitives/blob/feat/put/operators/put/PUT_PROBE.md) 了解 GPU 发起的 put 验证顺序。
 
 `feat/put` 只覆盖单 RM JFS、单 producer、单 outstanding、单 SGE、1..1024-byte WRITE。它不依赖 UCCL-EP，也不是完整 GDA 后端。目标机上的 MACA/驱动构建、UDMA 显存队列访问、GPU MMIO 可达性和 CQ 可见性尚需分别验证；本地静态检查不能替代硬件结果。
 

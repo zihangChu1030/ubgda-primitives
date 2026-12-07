@@ -1,4 +1,5 @@
 # Per-operator build products
+.build/
 operators/*/build/
 operators/*/.build/
 operators/*/gpu_queue_probe
