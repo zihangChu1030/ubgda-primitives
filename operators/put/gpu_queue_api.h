@@ -1,0 +1,21 @@
+/* SPDX-License-Identifier: MIT */
+#ifndef UDMA_GPU_QUEUE_API_H
+#define UDMA_GPU_QUEUE_API_H
+#include <stdint.h>
+#include "urma_types.h"
+#define GPUQ_ABI 0x47515131u
+/* Private opcode, pinned to the bundled provider patch. */
+#define GPUQ_CTL 14u
+enum gpuq_action { GPUQ_QUERY=0, GPUQ_CREATE, GPUQ_GOLDEN, GPUQ_RING,
+                   GPUQ_ACK, GPUQ_DESTROY };
+struct gpuq_request {
+    uint32_t abi, action;
+    uint64_t sq_va, cq_va, jfs, jfc, wr;
+    uint32_t depth, pi, ci;
+};
+struct gpuq_response {
+    uint32_t abi, depth, jfs_id, jfc_id;
+    uint64_t jfs, jfc, cpu_db, cq_record;
+    uint32_t golden[16];
+};
+#endif

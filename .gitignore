@@ -1,0 +1,12 @@
+# Per-operator build products
+operators/*/build/
+operators/*/.build/
+operators/*/gpu_queue_probe
+operators/*/gpu_put_probe
+operators/*/test_codec
+operators/*/test_put_codec
+operators/*/*.so
+operators/*/*.o
+operators/*/*_libraries.log
+operators/*/gpuq_*.log
+operators/*/gpup_*.log

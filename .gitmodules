@@ -1,0 +1,6 @@
+[submodule "UMDK_Metax"]
+	path = UMDK_Metax
+	url = https://github.com/gjiee/UMDK_Metax.git
+[submodule "urma_driver_Metax"]
+	path = urma_driver_Metax
+	url = https://github.com/gjiee/urma_driver_Metax.git
