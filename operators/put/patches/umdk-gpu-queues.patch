@@ -113,7 +113,7 @@ index 8f623df..ddc58b7 100644
 +        if (!jfc) return EIO;
 +        cfg.base_cfg.depth=r.depth; cfg.base_cfg.trans_mode=URMA_TM_RM;
 +        cfg.base_cfg.flag.bs.lock_free=1; cfg.base_cfg.max_sge=1;
-+        cfg.base_cfg.max_rsge=1; cfg.base_cfg.jfc=jfc;
++        cfg.base_cfg.max_rsge=1; cfg.base_cfg.max_inline_data=4; cfg.base_cfg.jfc=jfc;
 +        cfg.cstm_cfg.flag.bs.sq_cstm=1;
 +        cfg.cstm_cfg.flag.value |= 1U<<31;
 +        cfg.cstm_cfg.sq.buff=(void *)(uintptr_t)r.sq_va;
@@ -147,7 +147,7 @@ index 8f623df..ddc58b7 100644
 +        uint64_t buf[8]={0};
 +        bool dwqe=false;
 +        urma_jfs_wr_t *wr=(urma_jfs_wr_t *)(uintptr_t)r.wr;
-+        if (!wr || wr->opcode!=URMA_OPC_WRITE || wr->next || wr->flag.bs.inline_flag ||
++        if (!wr || wr->opcode!=URMA_OPC_WRITE || wr->next ||
 +            wr->rw.src.num_sge!=1 || wr->rw.dst.num_sge!=1 || !wr->tjetty) return EINVAL;
 +        shadow.gpu_queue=false; shadow.qbuf=buf; shadow.qbuf_curr=buf;
 +        shadow.qbuf_end=(char *)buf+64; shadow.pi=r.pi; shadow.ci=r.pi;

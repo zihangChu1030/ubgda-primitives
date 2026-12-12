@@ -16,7 +16,7 @@
 
 ## 其它 device 原语
 
-原语列表、它们与 UCCL-EP 的对应关系以及逐项验收计划见 [`operators/README.md`](https://github.com/zihangChu1030/ubgda-primitives/blob/main/operators/README.md)。每个 `feat/<primitive>` 分支的 `operators/<primitive>/PROBE.md` 记录独立验收契约和当前代码缺口。除 `feat/put` 外，其它原语目前是待实现的验证设计，不能把文档当作可运行程序或硬件通过结论。
+原语列表、它们与 UCCL-EP 的对应关系以及逐项验收计划见 [`operators/README.md`](https://github.com/zihangChu1030/ubgda-primitives/blob/main/operators/README.md)。`feat/put` 和 `feat/put_value` 有独立 GPU 提交运行模式；其余原语目前是验收设计，还没有对应 GPU WQE/runner。所有 GPU 路径仍需目标机编译和硬件验证。
 
 ## 获取代码
 

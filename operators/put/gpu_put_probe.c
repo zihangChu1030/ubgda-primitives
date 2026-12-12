@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT
- * One GPU-originated WRITE: VRAM payload/SQ/CQ and GPU MMIO. Not a benchmark.
+ * GPU-originated WRITE / inline WRITE: VRAM SQ/CQ and GPU MMIO. Not a benchmark.
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -32,6 +32,8 @@ static urma_token_id_t *payload_token;
 static urma_target_seg_t *payload_seg;
 static uint64_t payload_va;
 static bool pending;
+static bool value_mode;
+static uint32_t value_word;
 static unsigned depth=1024, src_offset, dst_offset, bytes=64;
 static uint64_t now_ms(void) {
     struct timespec ts;
@@ -128,7 +130,7 @@ static int create_gpu_queues(perftest_context_t *ctx,const perftest_config_t *cf
     backend_lib=dlopen(path,RTLD_NOW|RTLD_LOCAL);
     if (!backend_lib) { fprintf(stderr,"dlopen: %s\n",dlerror()); return 2; }
     dl_iterate_phdr(show_library,NULL);
-    gpup_get_api_fn get=(gpup_get_api_fn)dlsym(backend_lib,"gpup_get_backend_v1");
+    gpup_get_api_fn get=(gpup_get_api_fn)dlsym(backend_lib,"gpup_get_backend_v2");
     if (!get || !(backend=get()) || backend->abi!=GPUP_BACKEND_ABI) return 2;
     uint64_t sq=0,cq=0;
     if (backend->open(cfg->gpu_dev_id,depth,&backend_handle,&sq,&cq,&payload_va)) return 2;
@@ -194,6 +196,24 @@ static void make_wr(perftest_context_t *ctx,unsigned size,
     wr->rw.dst.sge=dst; wr->rw.dst.num_sge=1;
     wr->tjetty=ctx->import_tjfr[0];
 }
+static int golden_value(perftest_context_t *ctx,uint32_t value,
+                        unsigned target_offset,uint32_t pi,uint32_t words[16]) {
+    static uint32_t inline_source;
+    inline_source=value;
+    urma_jfs_wr_t wr={0}; urma_sge_t src={0},dst={0};
+    src.addr=(uintptr_t)&inline_source; src.len=sizeof(inline_source);
+    dst.addr=ctx->remote_seg[0].ubva.va+GUARD+target_offset;
+    dst.len=sizeof(inline_source); dst.tseg=ctx->import_tseg[0];
+    wr.opcode=URMA_OPC_WRITE;
+    wr.flag.bs.complete_enable=1; wr.flag.bs.inline_flag=1;
+    wr.rw.src.sge=&src; wr.rw.src.num_sge=1;
+    wr.rw.dst.sge=&dst; wr.rw.dst.num_sge=1;
+    wr.tjetty=ctx->import_tjfr[0];
+    struct gpuq_request r=request(GPUQ_GOLDEN); struct gpuq_response o;
+    r.wr=(uintptr_t)&wr; r.pi=pi;
+    if (ctl(ctx->urma_ctx,&r,&o)) return 1;
+    memcpy(words,o.golden,64); return 0;
+}
 static int golden(perftest_context_t *ctx, unsigned size,
                   unsigned source_offset,unsigned target_offset,
                   uint32_t pi,uint32_t words[16]) {
@@ -228,8 +248,14 @@ static int payload_check(perftest_context_t *ctx,unsigned window,bool changed,bo
         unsigned char want=0xcc;
         if (n>=GUARD && n<GUARD+window) {
             unsigned offset=(unsigned)n-GUARD;
-            want=changed && offset>=dst_offset && offset-dst_offset<bytes ?
-                gpup_pattern(src_offset+offset-dst_offset) : 0xa5;
+            if (changed && value_mode && offset>=dst_offset &&
+                offset-dst_offset<sizeof(value_word)) {
+                want=(unsigned char)(value_word >> ((offset-dst_offset)*8u));
+            } else {
+                want=changed && !value_mode && offset>=dst_offset &&
+                    offset-dst_offset<bytes ?
+                    gpup_pattern(src_offset+offset-dst_offset) : 0xa5;
+            }
         }
         if (p[n]!=want) {
             if (report) fprintf(stderr,"GPUP_DATA_MISMATCH offset=%zu got=%02x want=%02x\n",n,(unsigned)p[n],want);
@@ -263,8 +289,13 @@ static int experiment(perftest_context_t *ctx,perftest_config_t *cfg,bool create
     else receiver_init(ctx,cfg->size);
     if (agree(fd,10,1,rc)) return 2;
     if (sender) {
-        rc=golden(ctx,64,0,0,0,base);
-        if (!rc) rc=golden(ctx,bytes,src_offset,dst_offset,0,expected);
+        if (value_mode) {
+            rc=golden_value(ctx,value_word,0,0,base);
+            if (!rc) rc=golden_value(ctx,value_word,dst_offset,0,expected);
+        } else {
+            rc=golden(ctx,64,0,0,0,base);
+            if (!rc) rc=golden(ctx,bytes,src_offset,dst_offset,0,expected);
+        }
         if (!rc) {
             rc=backend->poll(backend_handle,objects.jfs_id,&state);
             if (rc) hold("GPU CQ preflight may still access VRAM");
@@ -278,11 +309,19 @@ static int experiment(perftest_context_t *ctx,perftest_config_t *cfg,bool create
     if (agree(fd,12,1,rc)) return 2;
     pending=true;
     if (sender) {
-        struct gpup_request put={0};
-        params_from_golden(&put.base,base,64);
-        put.src_offset=src_offset; put.dst_offset=dst_offset;
-        put.bytes=bytes; put.window_bytes=cfg->size;
-        rc=backend->put(backend_handle,&put,&state,wqe);
+        if (value_mode) {
+            struct gpup_value_request put={0};
+            params_from_golden(&put.base,base,sizeof(uint32_t));
+            put.dst_offset=dst_offset; put.value=value_word;
+            put.window_bytes=cfg->size;
+            rc=backend->put_value(backend_handle,&put,&state,wqe);
+        } else {
+            struct gpup_request put={0};
+            params_from_golden(&put.base,base,64);
+            put.src_offset=src_offset; put.dst_offset=dst_offset;
+            put.bytes=bytes; put.window_bytes=cfg->size;
+            rc=backend->put(backend_handle,&put,&state,wqe);
+        }
         if (!rc && (state.pi!=1 || state.sq_ci || state.cq_ci || memcmp(wqe,expected,64))) {
             fprintf(stderr,"GPUP_WQE_MISMATCH pi=%u ci=%u\n",state.pi,state.sq_ci);
             for (unsigned i=0;i<16;i++) fprintf(stderr,"dw%02u gpu=%08x cpu=%08x\n",i,wqe[i],expected[i]);
@@ -315,8 +354,12 @@ static int experiment(perftest_context_t *ctx,perftest_config_t *cfg,bool create
         if (rc) payload_check(ctx,cfg->size,true,true);
     }
     if (agree(fd,14,1,rc)) return 1;
-    printf("PASS_GPU_PUT: bytes=%u src_offset=%u dst_offset=%u GPU_WQE=1 GPU_DB=1 GPU_CQ=1 source=VRAM\n",
-           bytes,src_offset,dst_offset);
+    if (value_mode)
+        printf("PASS_GPU_PUT_VALUE: bytes=4 value=0x%08x dst_offset=%u GPU_WQE=1 GPU_DB=1 GPU_CQ=1 inline=1\n",
+               value_word,dst_offset);
+    else
+        printf("PASS_GPU_PUT: bytes=%u src_offset=%u dst_offset=%u GPU_WQE=1 GPU_DB=1 GPU_CQ=1 source=VRAM\n",
+               bytes,src_offset,dst_offset);
     return 0;
 }
 int main(int argc,char **argv) {
@@ -334,9 +377,18 @@ int main(int argc,char **argv) {
     fprintf(stderr,"Requires little-endian AArch64 target\n"); return 2;
 #endif
     depth=get_env("GPUQ_DEPTH",1024,1024,4096);
+    opt=getenv("GPUP_OP");
+    value_mode=opt && !strcmp(opt,"put_value");
+    if (opt && strcmp(opt,"put") && strcmp(opt,"put_value")) {
+        fprintf(stderr,"Invalid GPUP_OP; expected put or put_value\n"); return 2;
+    }
+    value_word=get_env("GPUP_VALUE",0,0,0xffffffffu);
     src_offset=get_env("GPUP_SRC_OFFSET",0,0,1024);
     dst_offset=get_env("GPUP_DST_OFFSET",0,0,1024);
     bytes=get_env("GPUP_BYTES",64,1,1024);
+    if (value_mode && bytes!=sizeof(uint32_t)) {
+        fprintf(stderr,"GPUP_OP=put_value requires GPUP_BYTES=4\n"); return 2;
+    }
     if (depth&(depth-1)) return 2;
     signal(SIGPIPE,SIG_IGN);
     perftest_context_t ctx={0}; perftest_config_t cfg={0};
@@ -359,8 +411,9 @@ int main(int argc,char **argv) {
         setsockopt(cfg.comm.sock_fd[0],SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof(tv))) { rc=2;goto out; }
     if (check_remote_cfg(&cfg)) { rc=2; goto out; }
     rc=create_ctx(&ctx,&cfg); if (rc) goto out; created=true;
-    fprintf(stderr,"GPUP role=%s mode=%s source=VRAM depth=%u window=%u src=%u dst=%u bytes=%u\n",
-            cfg.comm.server_ip?"sender":"receiver",argv[1],depth,cfg.size,src_offset,dst_offset,bytes);
+    fprintf(stderr,"GPUP role=%s mode=%s op=%s source=VRAM depth=%u window=%u src=%u dst=%u bytes=%u value=0x%08x\n",
+            cfg.comm.server_ip?"sender":"receiver",argv[1],value_mode?"put_value":"put",
+            depth,cfg.size,src_offset,dst_offset,bytes,value_word);
     rc=experiment(&ctx,&cfg,!strcmp(argv[1],"create"));
 out:
     if (pending) hold("pending DMA");

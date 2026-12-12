@@ -37,4 +37,28 @@ __device__ static inline int gpup_put_one(const gpup_device_ctx *ctx,
     return 0;
 }
 
+__device__ static inline int gpup_put_value_one(
+    const gpup_device_ctx *ctx, const gpup_value_request *request)
+{
+    gpuq_state *s = ctx->state;
+    gpuq_wire_params wire;
+    if (s->error || s->pi != s->sq_ci || !ctx->db ||
+        gpup_prepare_value_wire(request, &wire)) {
+        s->error = 5;
+        return 1;
+    }
+    uint32_t pi = s->pi;
+    uint32_t w[16];
+    gpuq_encode_inline_write(w, &wire, pi, ctx->depth, request->value);
+    volatile uint32_t *dst = ctx->sq + (pi & (ctx->depth - 1u)) * 16u;
+    for (unsigned j = 1; j < 16; j++) dst[j] = w[j];
+    __threadfence_system();
+    dst[0] = w[0];
+    __threadfence_system();
+    s->pi = pi + 1u;
+    __threadfence_system();
+    *ctx->db = pi + 1u;
+    return 0;
+}
+
 #endif
