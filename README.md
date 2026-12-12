@@ -14,6 +14,10 @@
 
 `feat/put` 只覆盖单 RM JFS、单 producer、单 outstanding、单 SGE、1..1024-byte WRITE。它不依赖 UCCL-EP，也不是完整 GDA 后端。目标机上的 MACA/驱动构建、UDMA 显存队列访问、GPU MMIO 可达性和 CQ 可见性尚需分别验证；本地静态检查不能替代硬件结果。
 
+## 其它 device 原语
+
+原语列表、它们与 UCCL-EP 的对应关系以及逐项验收计划见 [`operators/README.md`](https://github.com/zihangChu1030/ubgda-primitives/blob/main/operators/README.md)。每个 `feat/<primitive>` 分支的 `operators/<primitive>/PROBE.md` 记录独立验收契约和当前代码缺口。除 `feat/put` 外，其它原语目前是待实现的验证设计，不能把文档当作可运行程序或硬件通过结论。
+
 ## 获取代码
 
 ```bash
