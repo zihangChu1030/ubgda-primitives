@@ -7,7 +7,7 @@
 | 原语 | EP/GIN 对应 | 要单独证明什么 | 分支 | 当前状态 |
 |---|---|---|---|---|
 | `put` | `put_nbi_warp` / `gin.put` | GPU 写动态 WRITE WQE、敲铃、完成并得到远端 payload | [`feat/put`](put/PUT_PROBE.md) | 穿刺代码已写；待目标机验证 |
-| `put_value` | DeepEP `gin.put_value` | 把一个 32-bit 值作为 inline WRITE 数据发到远端；验证 inline WQE，不把它当作 atomic | `feat/put_value` | 本文档定义验收；device WQE/runner 尚待实现 |
+| `put_value` | DeepEP `gin.put_value` | 把一个 32-bit 值作为 inline WRITE 数据发到远端；验证 inline WQE，不把它当作 atomic | `feat/put_value` | 已增加 inline encoder 和独立运行模式；目标机编译/硬件待验证 |
 | `signal_add` | UCCL-EP `atomic_nonfetch_add`、GIN `red_add_rel` | 多个发送方对同一远端计数器做无丢失的原子加，并确认能力/内存序 | `feat/signal_add` | 本文档定义验收；atomic WQE/runner 尚待实现 |
 | `wait` | DeepEP `gin.wait(request)` | GPU 等待一个异步通信 request 的本地完成；返回后 request 资源可按 contract 回收 | `feat/wait` | 本文档定义验收；request/设备端完成接口尚待实现 |
 | `wait_signal` | DeepEP `gin.waitSignal` / UCCL-EP 接收计数轮询 | GPU 等远端 signal/计数达到指定 sequence，之后按 acquire 语义读 payload | `feat/wait_signal` | 本文档定义验收；设备端 signal polling 尚待实现 |
