@@ -258,10 +258,11 @@ static int host_map(void *handle, void *host_ptr, uint32_t bytes,
         b->maps[slot].used = true;
     }
     void *dev = nullptr;
-    if (check(mcHostGetDevicePointer(&dev, host_ptr, 0), "mcHostGetDevicePointer(mapped)"))
+    if (check(mcHostGetDevicePointer(&dev, (void *)aligned, 0),
+              "mcHostGetDevicePointer(mapped)"))
         return 1;
     if (!dev) return 1;
-    *gpu_ptr = (uint64_t)(uintptr_t)dev;
+    *gpu_ptr = (uint64_t)((uintptr_t)dev + (h - aligned));
     if (page_offset) *page_offset = (uint32_t)(h - aligned);
     return 0;
 }
