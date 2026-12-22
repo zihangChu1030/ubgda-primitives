@@ -18,6 +18,7 @@ struct gpuq_wire_params {
 struct gpuq_state {
     uint32_t pi, sq_ci, cq_ci, error;
     uint32_t last_cqe[16];
+    uint32_t wait_status;
 };
 GPUQ_HD static inline void gpuq_encode(uint32_t w[16], const struct gpuq_wire_params *p,
                                       uint32_t pi, uint32_t depth, uint32_t index,
@@ -37,6 +38,28 @@ GPUQ_HD static inline void gpuq_encode(uint32_t w[16], const struct gpuq_wire_pa
     w[8]=p->token; w[10]=(uint32_t)dst; w[11]=(uint32_t)(dst>>32);
     w[12]=p->length; w[14]=(uint32_t)src; w[15]=(uint32_t)(src>>32);
 }
+/* READ (0x6): remote source address is in the ctl word pair 10/11, local
+ * destination SGE VA is in dword pair 14/15. p->dst is the remote base and
+ * p->src is the local destination base for this encoder; no stride. */
+GPUQ_HD static inline void gpuq_encode_read(uint32_t w[16],
+                                            const struct gpuq_wire_params *p,
+                                            uint32_t pi, uint32_t depth)
+{
+    uint64_t remote=p->dst;
+    uint64_t local=p->src;
+    for (unsigned i=0;i<16;i++) w[i]=0;
+    w[0]=((pi+1u)&65535u) | ((p->flags&127u)<<16) |
+         ((p->token_en&1u)<<28) | ((p->remote_type&3u)<<29) |
+         ((pi&depth) ? 0u : 0x80000000u);
+    w[1]=(p->target_hint&255u)|(6u<<8);
+    w[2]=(p->tp_id&0xffffffu)|(1u<<24);
+    w[3]=p->segment_id&0xfffffu;
+    for (unsigned i=0;i<4;i++) w[4+i]=p->eid[i];
+    w[8]=p->token;
+    w[10]=(uint32_t)remote; w[11]=(uint32_t)(remote>>32);
+    w[12]=p->length; w[14]=(uint32_t)local; w[15]=(uint32_t)(local>>32);
+}
+
 /* 0=not ready, 1=accepted, negative=malformed/error completion.
  * V1 signals every WQE and requires in-order single-JFS completions. */
 GPUQ_HD static inline int gpuq_consume(struct gpuq_state *s, const uint32_t c[16],
