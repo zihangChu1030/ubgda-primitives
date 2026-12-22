@@ -174,6 +174,7 @@ static int open_multi_backend(unsigned gpu, unsigned depth, unsigned queues,
     if (!queues || queues > GPUP_MAX_QUEUES || depth < 1024 || depth > 4096 ||
         (depth & (depth - 1u))) return 1;
     backend *b = new backend{};
+    uintptr_t base = 0;
     b->depth = depth;
     b->queues = queues;
     size_t queue_bytes = (size_t)depth * 64u;
@@ -185,7 +186,7 @@ static int open_multi_backend(unsigned gpu, unsigned depth, unsigned queues,
               "mcMalloc(states)") ||
         check(mcMemset(b->states, 0, (size_t)queues * sizeof(*b->states)),
               "zero states")) goto error;
-    uintptr_t base = ((uintptr_t)b->sq_raw + 65535u) & ~(uintptr_t)65535u;
+    base = ((uintptr_t)b->sq_raw + 65535u) & ~(uintptr_t)65535u;
     for (unsigned q = 0; q < queues; q++) {
         b->sq[q] = (uint32_t *)(base + (uintptr_t)q * queue_bytes);
         b->cq[q] = (uint32_t *)(base + (uintptr_t)(queues + q) * queue_bytes);
