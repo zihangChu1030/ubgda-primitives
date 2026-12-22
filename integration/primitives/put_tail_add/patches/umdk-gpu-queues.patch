@@ -1,0 +1,558 @@
+diff --git a/src/urma/hw/udma/include/udma_gpu_queue_api.h b/src/urma/hw/udma/include/udma_gpu_queue_api.h
+new file mode 100644
+index 0000000..00a3f65
+--- /dev/null
++++ b/src/urma/hw/udma/include/udma_gpu_queue_api.h
+@@ -0,0 +1,22 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef UDMA_GPU_QUEUE_API_H
++#define UDMA_GPU_QUEUE_API_H
++#include <stdint.h>
++#include "urma_types.h"
++#define GPUQ_ABI 0x47515131u
++/* Private opcode, pinned to the bundled provider patch. */
++#define GPUQ_CTL 14u
++enum gpuq_action { GPUQ_QUERY=0, GPUQ_CREATE, GPUQ_GOLDEN, GPUQ_RING,
++                   GPUQ_ACK, GPUQ_DESTROY, GPUQ_RECONCILE };
++struct gpuq_request {
++    uint32_t abi, action;
++    uint64_t sq_va, cq_va, jfs, jfc, wr;
++    uint32_t depth, pi, ci;
++};
++struct gpuq_response {
++    uint32_t abi, depth, jfs_id, jfc_id;
++    uint64_t jfs, jfc, cpu_db, cq_record, db_map_base;
++    uint32_t db_map_bytes;
++    uint32_t golden[16];
++};
++#endif
+diff --git a/src/urma/hw/udma/include/udma_u_ctl.h b/src/urma/hw/udma/include/udma_u_ctl.h
+index c2caf65..70f5b9d 100644
+--- a/src/urma/hw/udma/include/udma_u_ctl.h
++++ b/src/urma/hw/udma/include/udma_u_ctl.h
+@@ -165,6 +165,7 @@ enum udma_u_user_ctl_opcode {
+ 	UDMA_U_USER_CTL_QUERY_TP_SPORT,
+ 	UDMA_U_USER_CTL_QUERY_CQE_AUX_INFO,
+ 	UDMA_U_USER_CTL_QUERY_AE_AUX_INFO,
++	UDMA_U_USER_CTL_GPU_QUEUE_V1,
+ 	UDMA_U_USER_CTL_MAX,
+ };
+ 
+diff --git a/src/urma/hw/udma/udma_u_common.h b/src/urma/hw/udma/udma_u_common.h
+index d885834..2b7e1d5 100644
+--- a/src/urma/hw/udma/udma_u_common.h
++++ b/src/urma/hw/udma/udma_u_common.h
+@@ -98,6 +98,8 @@ struct udma_u_context {
+ 	uint32_t		jfr_sge;
+ 	bool			sq_reserved;
+ 	bool			sva_sep_mode_en;
++	bool			atomic_add_en;
++	uint32_t gpuq_abi;
+ 	uint32_t		ccu_jetty_start_id;
+ 	uint32_t		ccu_jetty_max_cnt;
+ 	bool			hugepage_enable;
+@@ -118,6 +120,7 @@ struct udma_u_context {
+ };
+ 
+ struct udma_u_jetty_queue {
++	bool gpu_queue;
+ 	struct udma_u_context *ctx;
+ 	/* Command queue */
+ 	void *qbuf; /* Base virtual address of command buffer */
+diff --git a/src/urma/hw/udma/udma_u_ctl.c b/src/urma/hw/udma/udma_u_ctl.c
+index 8f623df..fa9e9ae 100644
+--- a/src/urma/hw/udma/udma_u_ctl.c
++++ b/src/urma/hw/udma/udma_u_ctl.c
+@@ -372,6 +372,8 @@ static urma_jfs_t *udma_u_create_jfs_ex(urma_context_t *ctx,
+ 	struct udma_u_context *udma_ctx = to_udma_u_ctx(ctx);
+ 	struct udma_u_jfs *jfs;
+ 
++	if ((cfg_ex->cstm_cfg.flag.value & (1U << 31)) &&
++	    udma_ctx->gpuq_abi != 0x47515131U) return NULL;
+ 	if (udma_u_verify_jfs_param_ex(ctx, cfg_ex))
+ 		return NULL;
+ 
+@@ -389,6 +391,7 @@ static urma_jfs_t *udma_u_create_jfs_ex(urma_context_t *ctx,
+ 	}
+ 
+ 	jfs->sq.cstm = cfg_ex->cstm_cfg.flag.bs.sq_cstm;
++	jfs->sq.gpu_queue = !!(cfg_ex->cstm_cfg.flag.value & (1U << 31));
+ 	jfs->sq.pi_type = cfg_ex->pi_type;
+ 	jfs->jfs_type = (uint32_t)cfg_ex->jetty_type;
+ 	jfs->sq.db.id = cfg_ex->id;
+@@ -1133,7 +1136,144 @@ static int udma_u_query_ae_aux_info(urma_context_t *ctx, urma_user_ctl_in_t *in,
+ 	return ret;
+ }
+ 
++
++/* Private GPU queue experiment. No automatic host queue fallback. */
++#include "udma_gpu_queue_api.h"
++static urma_jfc_t *gpuq_create_cq(urma_context_t *ctx, uint64_t va, uint32_t depth)
++{
++    struct udma_u_context *uc = to_udma_u_ctx(ctx);
++    struct udma_u_jfc *j = calloc(1, sizeof(*j));
++    struct udma_create_jfc_ucmd cmd = {};
++    urma_cmd_udrv_priv_t data = {};
++    urma_jfc_cfg_t cfg = {};
++    if (!j) return NULL;
++    cfg.depth = depth;
++    cfg.flag.bs.lock_free = 1;
++    j->cq.ctx = uc; j->cq.qbuf = (void *)(uintptr_t)va;
++    j->cq.qbuf_size = depth * 64u; j->cq.baseblk_cnt = depth;
++    j->cq.baseblk_mask = depth-1; j->cq.baseblk_shift = 6;
++    j->cq.cstm = true; j->cq.gpu_queue = true; j->cq.lock_free = true;
++    j->sw_db = udma_u_alloc_sw_db(uc, UDMA_JFC_TYPE_DB);
++    if (!j->sw_db) { free(j); return NULL; }
++    *j->sw_db = 0;
++    cmd.buf_addr = va; cmd.buf_len = depth*64u;
++    cmd.db_addr = (uintptr_t)j->sw_db; cmd.rsv1 = GPUQ_ABI;
++    udma_u_set_udata(&data, &cmd, sizeof(cmd), NULL, 0);
++    if (urma_cmd_create_jfc(ctx, &j->base, &cfg, &data)) {
++        udma_u_free_sw_db(uc,j->sw_db,UDMA_JFC_TYPE_DB); free(j); return NULL;
++    }
++    j->cq.idx = j->base.jfc_id.id; j->cq_shift = align_power2(depth); j->arm_sn=1;
++    return &j->base;
++}
++static int udma_u_gpu_queue(urma_context_t *ctx, urma_user_ctl_in_t *in,
++                           urma_user_ctl_out_t *out, enum udma_u_user_ctl_opcode op)
++{
++    struct gpuq_request r;
++    struct gpuq_response o = {};
++    struct udma_u_context *uc = to_udma_u_ctx(ctx);
++    struct udma_u_jfs *s;
++    struct udma_u_jfc *c;
++    urma_jfs_t *jfs;
++    urma_jfc_t *jfc;
++    int ret = 0;
++    (void)op;
++    if (!in->addr || in->len != sizeof(r) || !out->addr || out->len != sizeof(o)) return EINVAL;
++    memcpy(&r,(void *)(uintptr_t)in->addr,sizeof(r));
++    if (r.abi != GPUQ_ABI || uc->gpuq_abi != GPUQ_ABI || uc->cqe_size != 64) return EOPNOTSUPP;
++    o.abi=GPUQ_ABI;
++    if (r.action==GPUQ_QUERY) goto done;
++    if (r.action==GPUQ_CREATE) {
++        struct udma_u_jfs_cfg_ex cfg = {};
++        uint64_t n = (uint64_t)r.depth*64u;
++        if (r.depth<1024 || r.depth>4096 || r.depth>ctx->dev->sysfs_dev->dev_attr.dev_cap.max_jfc_depth ||
++            (r.depth&(r.depth-1)) ||
++            !r.sq_va || !r.cq_va || (r.sq_va&65535u) || (r.cq_va&65535u) ||
++            r.sq_va+n<r.sq_va || r.cq_va+n<r.cq_va ||
++            (r.sq_va<r.cq_va+n && r.cq_va<r.sq_va+n)) return EINVAL;
++        jfc=gpuq_create_cq(ctx,r.cq_va,r.depth);
++        if (!jfc) return EIO;
++        cfg.base_cfg.depth=r.depth; cfg.base_cfg.trans_mode=URMA_TM_RM;
++        cfg.base_cfg.flag.bs.lock_free=1; cfg.base_cfg.max_sge=1;
++        cfg.base_cfg.max_rsge=1; cfg.base_cfg.jfc=jfc;
++        cfg.cstm_cfg.flag.bs.sq_cstm=1;
++        cfg.cstm_cfg.flag.value |= 1U<<31;
++        cfg.cstm_cfg.sq.buff=(void *)(uintptr_t)r.sq_va;
++        cfg.cstm_cfg.sq.buff_size=r.depth*64u;
++        cfg.jetty_type=UDMA_U_NORMAL_JETTY_TYPE; cfg.sqebb_num=r.depth;
++        jfs=udma_u_create_jfs_ex(ctx,&cfg);
++        if (!jfs) {
++            if (udma_u_delete_jfc(jfc)) {
++                /* Return live object so caller retains VRAM and can report it. */
++                o.jfc=(uintptr_t)jfc;
++            }
++            ret=EIO; goto done;
++        }
++        s=to_udma_u_jfs(jfs); c=to_udma_u_jfc(jfc);
++        o.depth=s->sq.baseblk_cnt; o.jfs=(uintptr_t)jfs; o.jfc=(uintptr_t)jfc;
++        o.jfs_id=jfs->jfs_id.id; o.jfc_id=jfc->jfc_id.id;
++        o.cpu_db=(uintptr_t)s->sq.db.addr+UDMA_DOORBELL_OFFSET;
++        o.cq_record=(uintptr_t)c->sw_db;
++        o.db_map_base=(uintptr_t)s->sq.db.addr;
++        o.db_map_bytes=uc->page_size;
++        goto done;
++    }
++    jfs=(urma_jfs_t *)(uintptr_t)r.jfs; jfc=(urma_jfc_t *)(uintptr_t)r.jfc;
++    if (!jfs || !jfc || jfs->urma_ctx!=ctx || jfc->urma_ctx!=ctx ||
++        jfs->jfs_cfg.jfc!=jfc) return EINVAL;
++    s=to_udma_u_jfs(jfs); c=to_udma_u_jfc(jfc);
++    if (!s->sq.gpu_queue || !c->cq.gpu_queue) return EINVAL;
++    if (r.action==GPUQ_GOLDEN) {
++        struct udma_u_jetty_queue shadow=s->sq;
++        struct udma_jfs_sqe_ctl *wqe;
++        uint64_t buf[8]={0};
++        bool dwqe=false;
++        urma_jfs_wr_t *wr=(urma_jfs_wr_t *)(uintptr_t)r.wr;
++        if (!wr || wr->next || wr->flag.bs.inline_flag || !wr->tjetty) return EINVAL;
++        if (wr->opcode==URMA_OPC_WRITE) {
++            if (wr->rw.src.num_sge!=1 || wr->rw.dst.num_sge!=1) return EINVAL;
++        } else if (wr->opcode==URMA_OPC_WRITE_ATOMIC) {
++            if (!uc->atomic_add_en) return EOPNOTSUPP;
++            if (wr->rw.src.num_sge!=1 || wr->rw.dst.num_sge!=2) return EINVAL;
++        } else return EINVAL;
++        shadow.gpu_queue=false; shadow.qbuf=buf; shadow.qbuf_curr=buf;
++        shadow.qbuf_end=(char *)buf+64; shadow.pi=r.pi; shadow.ci=r.pi;
++        shadow.wrid=calloc(shadow.baseblk_cnt,sizeof(uintptr_t));
++        if (!shadow.wrid) return ENOMEM;
++        ret=udma_u_post_one_wr(uc,&shadow,wr,&wqe,&dwqe);
++        if (!ret && shadow.pi!=r.pi+1u) ret=EINVAL;
++        if (!ret) { wqe->sqe_bb_idx=shadow.pi; memcpy(o.golden,buf,64); }
++        free(shadow.wrid);
++    } else if (r.action==GPUQ_RING) {
++        /* One in-flight batch; producer value was read back after GPU completion. */
++        uint32_t count=r.pi-s->sq.pi;
++        if (s->sq.pi!=s->sq.ci || !count || count>=s->sq.baseblk_cnt) return EINVAL;
++        s->sq.pi=r.pi;
++        UDMA_TO_DEVICE_BARRIER();
++        udma_update_sq_db(&s->sq); /* ordinary 32-bit CPU MMIO; never DWQE */
++    } else if (r.action==GPUQ_RECONCILE) {
++        /* After GPU-observed completions only: synchronize shadow PI, no MMIO. */
++        uint32_t count=r.pi-s->sq.pi;
++        if (s->sq.pi!=s->sq.ci || count>=s->sq.baseblk_cnt) return EINVAL;
++        s->sq.pi=r.pi;
++    } else if (r.action==GPUQ_ACK) {
++        uint32_t count=r.ci-c->cq.ci;
++        if (!count || count!=s->sq.pi-s->sq.ci || r.pi!=s->sq.pi) return EINVAL;
++        c->cq.ci=r.ci; s->sq.ci=r.pi;
++        UDMA_TO_DEVICE_BARRIER();
++        *c->sw_db=r.ci & UDMA_U_JFC_DB_CI_IDX_M;
++    } else if (r.action==GPUQ_DESTROY) {
++        if (s->sq.pi!=s->sq.ci) return EBUSY;
++        ret=udma_u_delete_jfs(jfs);
++        if (!ret) { o.jfs=0; ret=udma_u_delete_jfc(jfc); o.jfc=ret ? r.jfc : 0; }
++        else { o.jfs=r.jfs; o.jfc=r.jfc; }
++    } else ret=EINVAL;
++done:
++    memcpy((void *)(uintptr_t)out->addr,&o,sizeof(o));
++    return ret;
++}
++
+ static udma_u_user_ctl_ops g_udma_u_user_ctl_ops[] = {
++	[UDMA_U_USER_CTL_GPU_QUEUE_V1] = udma_u_gpu_queue,
+ 	[UDMA_U_USER_CTL_CREATE_JFR_EX] = udma_u_jfr_ops_ex,
+ 	[UDMA_U_USER_CTL_DELETE_JFR_EX] = udma_u_jfr_ops_ex,
+ 	[UDMA_U_USER_CTL_CREATE_JFS_EX] = udma_u_jfs_ops_ex,
+diff --git a/src/urma/hw/udma/udma_u_jfc.c b/src/urma/hw/udma/udma_u_jfc.c
+index 86552cf..ab04d26 100644
+--- a/src/urma/hw/udma/udma_u_jfc.c
++++ b/src/urma/hw/udma/udma_u_jfc.c
+@@ -748,6 +748,7 @@ int udma_u_poll_jfc(urma_jfc_t *jfc, int cr_cnt, urma_cr_t *cr)
+ 	uint32_t ci;
+ 	int npolled;
+ 
++	if (udma_u_jfc->cq.gpu_queue) return -EINVAL;
+ 	if (!udma_u_jfc->cq.lock_free)
+ 		(void)pthread_spin_lock(&udma_u_jfc->cq.lock);
+ 
+diff --git a/src/urma/hw/udma/udma_u_jfs.c b/src/urma/hw/udma/udma_u_jfs.c
+index 19bca9e..5dcedee 100644
+--- a/src/urma/hw/udma/udma_u_jfs.c
++++ b/src/urma/hw/udma/udma_u_jfs.c
+@@ -24,6 +24,8 @@ static uint32_t get_ctl_len(uint8_t opcode)
+ 		return SQE_WRITE_IMM_CTL_LEN;
+ 	case UDMA_OPCODE_WRITE_WITH_NOTIFY:
+ 		return SQE_WRITE_NOTIFY_CTL_LEN;
++	case UDMA_OPCODE_WRITE_WITH_ATOMICSTORE_ADD:
++		return SQE_WRITE_ATOMICADD_CTL_LEN;
+ 	default:
+ 		return SQE_NORMAL_CTL_LEN;
+ 	}
+@@ -61,6 +63,8 @@ static uint32_t get_wqebb_cnt(struct udma_jfs_sqe_ctl *wqe_ctl)
+ 		break;
+ 	case UDMA_OPCODE_NOP:
+ 		return NOP_WQEBB_CNT;
++	case UDMA_OPCODE_WRITE_WITH_ATOMICSTORE_ADD:
++		return WRITE_WITH_ATOMICSTORE_ADD_WQEBB_CNT;
+ 	default:
+ 		break;
+ 	}
+@@ -124,6 +128,7 @@ static int udma_u_exec_jfs_active_cmd(struct udma_u_jfs *jfs, urma_jfs_cfg_t *cf
+ 	cmd.sqe_bb_cnt = jfs->sq.sqe_bb_cnt;
+ 	cmd.pi_type = jfs->sq.pi_type;
+ 	cmd.non_pin = jfs->sq.cstm;
++	cmd.rsv1 = jfs->sq.gpu_queue ? 0x47515131U : 0;
+ 	cmd.is_hugepage = jfs->sq.hugepage != NULL;
+ 	cmd.jetty_type = jfs->jfs_type;
+ 	cmd.jfs_id = jfs->sq.db.id;
+@@ -163,6 +168,7 @@ int udma_u_exec_jfs_create_cmd(urma_context_t *ctx, struct udma_u_jfs *jfs,
+ 	cmd.sqe_bb_cnt = jfs->sq.sqe_bb_cnt;
+ 	cmd.pi_type = jfs->sq.pi_type;
+ 	cmd.non_pin = jfs->sq.cstm;
++	cmd.rsv1 = jfs->sq.gpu_queue ? 0x47515131U : 0;
+ 	cmd.is_hugepage = jfs->sq.hugepage != NULL;
+ 	cmd.jetty_type = jfs->jfs_type;
+ 	cmd.jfs_id = jfs->sq.db.id;
+@@ -377,7 +383,8 @@ static void udma_write_dsqe(struct udma_u_jetty_queue *sq,
+ }
+ 
+ static bool udma_check_sge_num_and_opcode(urma_opcode_t opcode, struct udma_u_jetty_queue *sq,
+-					  urma_jfs_wr_t *wr, uint8_t *udma_opcode)
++					  urma_jfs_wr_t *wr, uint8_t *udma_opcode,
++					  bool is_atomic_add_en)
+ {
+ 	switch (opcode) {
+ 	case URMA_OPC_READ:
+@@ -392,6 +399,13 @@ static bool udma_check_sge_num_and_opcode(urma_opcode_t opcode, struct udma_u_je
+ 	case URMA_OPC_WRITE_NOTIFY:
+ 		*udma_opcode = UDMA_OPCODE_WRITE_WITH_NOTIFY;
+ 		goto write_with_notify_sge_check;
++	case URMA_OPC_WRITE_ATOMIC:
++		if (!is_atomic_add_en || wr->flag.bs.inline_flag)
++			return true;
++		*udma_opcode = UDMA_OPCODE_WRITE_WITH_ATOMICSTORE_ADD;
++		return wr->rw.src.num_sge != UDMA_JFS_MAX_SGE_STOMICADD ||
++		       wr->rw.src.num_sge > sq->max_sge_num ||
++		       wr->rw.dst.num_sge != WRITE_ATOMICADD_DSGE_NUM;
+ 	case URMA_OPC_SEND:
+ 		*udma_opcode = UDMA_OPCODE_SEND;
+ 		goto send_sge_check;
+@@ -450,6 +464,8 @@ static uint32_t get_max_inline_size(uint8_t opcode, uint32_t sq_inline_size)
+ 		return UDMA_MIN(sq_inline_size, SQE_WRITE_IMM_INLINE_SIZE);
+ 	case UDMA_OPCODE_WRITE_WITH_NOTIFY:
+ 		return UDMA_MIN(sq_inline_size, SQE_WRITE_NTF_INLINE_SIZE);
++	case UDMA_OPCODE_WRITE_WITH_ATOMICSTORE_ADD:
++		return UDMA_MIN(sq_inline_size, SQE_WRITE_ATOMICADD_INLINE_SIZE);
+ 	default:
+ 		return sq_inline_size;
+ 	}
+@@ -543,7 +559,7 @@ static int udma_fill_write_sqe(struct udma_jfs_sqe_ctl *ctrl, urma_jfs_wr_t *wr,
+ 		}
+ 		ctrl->inline_msg_len = total_len;
+ 		wqe_info->wqe_cnt = (ctrl_len + total_len - 1) / UDMA_JFS_WQEBB + 1;
+-	} else {
++	} else if (wqe_info->opcode != UDMA_OPCODE_WRITE_WITH_ATOMICSTORE_ADD) {
+ 		for (i = 0; i < wr->rw.src.num_sge; i++) {
+ 			if (sgl[i].len == 0)
+ 				continue;
+@@ -555,11 +571,23 @@ static int udma_fill_write_sqe(struct udma_jfs_sqe_ctl *ctrl, urma_jfs_wr_t *wr,
+ 			sge_num++;
+ 		}
+ 		wqe_info->wqe_cnt = (ctrl_len + (sge_num - 1) * UDMA_SGE_SIZE) / UDMA_JFS_WQEBB + 1;
++	} else {
++		if (sgl[0].len > SQE_CTL_ATOMICADD_LEN_BIT) {
++			UDMA_LOG_ERR("local payload length overflow.\n");
++			return EINVAL;
++		}
++		dst_addr = udma_inc_ptr_wrap((uint8_t *)ctrl, SQE_ATOMICADD_DATA_ADDR_FIELD,
++					     (uint8_t *)sq->qbuf, (uint8_t *)sq->qbuf_end);
++		memcpy(dst_addr, &sgl[0].addr, sizeof(uint64_t));
++		ctrl->sge_num = sgl[0].len & SQE_CTL_ATOMICADD_LEN_L_BIT;
++		ctrl->write_len = (sgl[0].len & SQE_CTL_ATOMICADD_LEN_H_BIT) >> WRITE_ATOMICADD_LEN_H_OFFSET;
++		wqe_info->wqe_cnt = WRITE_WITH_ATOMICSTORE_ADD_WQEBB_CNT;
+ 	}
+ 
+ 	sgl = wr->rw.dst.sge;
+ 	udma_seg = to_udma_u_seg(sgl[0].tseg);
+-	ctrl->sge_num = sge_num;
++	if (wqe_info->opcode != UDMA_OPCODE_WRITE_WITH_ATOMICSTORE_ADD)
++		ctrl->sge_num = sge_num;
+ 	ctrl->rmt_jetty_or_seg_id = udma_seg->tid;
+ 	ctrl->token_en = udma_seg->token_value_valid;
+ 	ctrl->rmt_token_value = udma_seg->token_value.token;
+@@ -570,6 +598,55 @@ static int udma_fill_write_sqe(struct udma_jfs_sqe_ctl *ctrl, urma_jfs_wr_t *wr,
+ 	return 0;
+ }
+ 
++static void udma_copy_atomic_add_sq(struct udma_jfs_sqe_ctl *wqe_ctl,
++				    struct udma_u_jetty_queue *sq,
++				    struct udma_u_target_jetty *udma_tjetty, urma_sge_t *sgl,
++				    urma_jfs_wr_t *wr)
++{
++	memcpy(udma_inc_ptr_wrap((uint8_t *)wqe_ctl, SQE_WRITE_ATOMICADD_EID_FIELD,
++				 (uint8_t *)sq->qbuf, (uint8_t *)sq->qbuf_end),
++	       (void *)udma_tjetty->le_eid.raw, sizeof(uint8_t) * UDMA_SQE_RMT_EID_SIZE);
++	memcpy(udma_inc_ptr_wrap((uint8_t *)wqe_ctl, SQE_WRITE_ATOMICADD_RMT_ADDR_FIELD,
++				 (uint8_t *)sq->qbuf, (uint8_t *)sq->qbuf_end),
++	       &sgl[0].addr, sizeof(uint64_t));
++	memcpy(udma_inc_ptr_wrap((uint8_t *)wqe_ctl, SQE_ATOMICADD_ADDR_FIELD,
++				 (uint8_t *)sq->qbuf, (uint8_t *)sq->qbuf_end),
++	       &sgl[1].addr, sizeof(uint64_t));
++	memcpy(udma_inc_ptr_wrap((uint8_t *)wqe_ctl, SQE_ATOMICADD_DATA_FIELD,
++				 (uint8_t *)sq->qbuf, (uint8_t *)sq->qbuf_end),
++	       &wr->rw.notify_data, sizeof(uint64_t));
++}
++
++static int udma_fill_write_with_atomic_add(struct udma_jfs_sqe_ctl *wqe_ctl,
++					   struct udma_u_jetty_queue *sq,
++					   urma_target_jetty_t *tjetty,
++					   struct udma_wqe_info *wqe_info,
++					   urma_jfs_wr_t *wr)
++{
++	struct udma_u_target_jetty *udma_tjetty = to_udma_u_target_jetty(tjetty);
++	struct udma_token_info *token_info;
++	struct udma_u_segment *udma_seg;
++	urma_sge_t *sgl;
++	int ret;
++
++	ret = udma_fill_write_sqe(wqe_ctl, wr, wqe_info, sq);
++	if (ret)
++		return ret;
++	sgl = wr->rw.dst.sge;
++	udma_seg = to_udma_u_seg(sgl[0].tseg);
++	memcpy(udma_inc_ptr_wrap((uint8_t *)wqe_ctl, SQE_WRITE_ATOMICADD_RMT_TOKEN_FIELD,
++				 (uint8_t *)sq->qbuf, (uint8_t *)sq->qbuf_end),
++	       (void *)&udma_seg->token_value.token,
++	       sizeof(udma_seg->token_value.token));
++	udma_seg = to_udma_u_seg(sgl[1].tseg);
++	token_info = (struct udma_token_info *)((void *)wqe_ctl + WRITE_ATOMICADD_TOKEN_FIELD);
++	token_info->atomic_add.token_id = udma_seg->tid;
++	token_info->atomic_add.token_value = udma_seg->token_value.token &
++					     SQE_CTL_ATOMICADD_TOKEN_ID_BIT;
++	udma_copy_atomic_add_sq(wqe_ctl, sq, udma_tjetty, sgl, wr);
++	return 0;
++}
++
+ static int udma_fill_read_sqe(struct udma_jfs_sqe_ctl *ctrl, urma_jfs_wr_t *wr,
+ 			      uint32_t *wqe_cnt, struct udma_u_jetty_queue *sq)
+ {
+@@ -729,8 +806,8 @@ static int udma_parse_jfs_wr(struct udma_jfs_sqe_ctl *wqe_ctl,
+ 			     ((void *)((char *)wqe_ctl + WRITE_IMM_TOKEN_FIELD));
+ 		memcpy((void *)((char *)wqe_ctl + SQE_WRITE_IMM_FIELD), &wr->rw.notify_data,
+ 		       sizeof(uint64_t));
+-		token_info->token_id = tjetty->id.id;
+-		token_info->token_value = udma_tjetty->token_value;
++		token_info->normal.token_id = tjetty->id.id;
++		token_info->normal.token_value = udma_tjetty->token_value;
+ 		return ret;
+ 	case UDMA_OPCODE_WRITE_WITH_NOTIFY:
+ 		ret = udma_fill_write_sqe(wqe_ctl, wr, wqe_info, sq);
+@@ -740,8 +817,8 @@ static int udma_parse_jfs_wr(struct udma_jfs_sqe_ctl *wqe_ctl,
+ 		udma_seg = to_udma_u_seg(sgl[1].tseg);
+ 		token_info = (struct udma_token_info *)
+ 			     ((void *)((char *)wqe_ctl + WRITE_NOTIFY_TOKEN_FIELD));
+-		token_info->token_id = udma_seg->tid;
+-		token_info->token_value = udma_seg->token_value.token;
++		token_info->normal.token_id = udma_seg->tid;
++		token_info->normal.token_value = udma_seg->token_value.token;
+ 		memcpy(udma_inc_ptr_wrap((uint8_t *)wqe_ctl, SQE_NOTIFY_ADDR_FIELD, (uint8_t *)sq->qbuf,
+ 					 (uint8_t *)sq->qbuf_end), &sgl[1].addr,
+ 					 sizeof(uint64_t));
+@@ -757,6 +834,8 @@ static int udma_parse_jfs_wr(struct udma_jfs_sqe_ctl *wqe_ctl,
+ 	case UDMA_OPCODE_FAA:
+ 		wqe_info->wqe_cnt = UDMA_ATOMIC_WQE_BB_NUM;
+ 		return udma_fill_faa_sqe(wqe_ctl, wr, sq);
++	case UDMA_OPCODE_WRITE_WITH_ATOMICSTORE_ADD:
++		return udma_fill_write_with_atomic_add(wqe_ctl, sq, tjetty, wqe_info, wr);
+ 	default:
+ 		return 0;
+ 	}
+@@ -795,7 +874,8 @@ static bool udma_check_sq_overflow(struct udma_u_jetty_queue *sq, urma_jfs_wr_t
+ 	if (udma_opcode <= UDMA_OPCODE_SEND_WITH_INVALID) {
+ 		num_sge_wr = wr->send.src.num_sge;
+ 		sgl = wr->send.src.sge;
+-	} else if (udma_opcode >= UDMA_OPCODE_WRITE && udma_opcode <= UDMA_OPCODE_WRITE_WITH_NOTIFY) {
++	} else if ((udma_opcode >= UDMA_OPCODE_WRITE && udma_opcode <= UDMA_OPCODE_WRITE_WITH_NOTIFY) ||
++		   udma_opcode == UDMA_OPCODE_WRITE_WITH_ATOMICSTORE_ADD) {
+ 		num_sge_wr = wr->rw.src.num_sge;
+ 		sgl = wr->rw.src.sge;
+ 	} else {
+@@ -878,7 +958,9 @@ urma_status_t udma_u_post_one_wr(struct udma_u_context *udma_ctx,
+ 	urma_status_t ret;
+ 	uint32_t i;
+ 
+-	if (udma_check_sge_num_and_opcode(wr->opcode, sq, wr, &wqe_info.opcode)) {
++	if (sq->gpu_queue) return URMA_EINVAL;
++	if (udma_check_sge_num_and_opcode(wr->opcode, sq, wr, &wqe_info.opcode,
++					  udma_ctx->atomic_add_en)) {
+ 		UDMA_LOG_ERR("wr sge num or opcode is invalid.\n");
+ 		return URMA_EINVAL;
+ 	}
+diff --git a/src/urma/hw/udma/udma_u_jfs.h b/src/urma/hw/udma/udma_u_jfs.h
+index 26e51d7..3c140c1 100644
+--- a/src/urma/hw/udma/udma_u_jfs.h
++++ b/src/urma/hw/udma/udma_u_jfs.h
+@@ -34,7 +34,8 @@ struct udma_jfs_sqe_ctl {
+ 	uint32_t sge_num : 8;
+ 	/* byte 16 */
+ 	uint32_t rmt_jetty_or_seg_id : 20;
+-	uint32_t rsv2 : 12;
++	uint32_t write_len : 10;
++	uint32_t rsv2 : 2;
+ 	/* byte 20 - 32 */
+ 	uint8_t rmt_eid[URMA_EID_SIZE];
+ 	/* byte 36 */
+@@ -59,9 +60,19 @@ struct udma_jfs_wqebb {
+ };
+ 
+ struct udma_token_info {
+-	uint32_t token_id : 20;
+-	uint32_t rsv : 12;
+-	uint32_t token_value;
++	union {
++		struct {
++			uint32_t token_id : 20;
++			uint32_t rsv : 12;
++			uint32_t token_value;
++		} normal;
++		struct {
++			uint32_t token_id : 20;
++			uint32_t local_token_id_l : 12;
++			uint32_t token_value : 24;
++			uint32_t local_token_id_h : 8;
++		} atomic_add;
++	};
+ };
+ 
+ enum udma_jfs_opcode {
+@@ -76,16 +87,21 @@ enum udma_jfs_opcode {
+ 	UDMA_OPCODE_FAA = 0xb,
+ 	UDMA_OPCODE_NOP = 0x11,
+ 	UDMA_OPCODE_INVALID = 0x12,
++	UDMA_OPCODE_WRITE_WITH_ATOMICSTORE_ADD = 0x19,
+ };
+ 
+ #define MAX_SQE_BB_NUM 4
+ #define UDMA_JFS_MAX_SGE_READ 6
+ #define UDMA_JFS_MAX_SGE_NOTIFY 11
+ #define UDMA_JFS_MAX_SGE_WRITE_IMM 12
++#define UDMA_JFS_MAX_SGE_STOMICADD 1
+ #define NOP_WQEBB_CNT 1
++#define WRITE_WITH_ATOMICSTORE_ADD_WQEBB_CNT 1
+ #define SQE_NORMAL_CTL_LEN 48
+ #define SQE_WRITE_IMM_CTL_LEN 64
+ #define SQE_WRITE_NOTIFY_CTL_LEN 80
++#define SQE_WRITE_ATOMICADD_CTL_LEN 56
++#define SQE_WRITE_ATOMICADD_INLINE_SIZE 8
+ #define SQE_WRITE_IMM_INLINE_SIZE 192u
+ #define SQE_WRITE_NTF_INLINE_SIZE 176u
+ #define UDMA_ATOMIC_WQE_BB_NUM 2
+@@ -99,11 +115,26 @@ enum udma_jfs_opcode {
+ 
+ #define SQE_SEND_IMM_FIELD 40
+ #define SQE_WRITE_IMM_FIELD 48
++#define SQE_WRITE_ATOMICADD_EID_FIELD 16
++#define SQE_WRITE_ATOMICADD_RMT_TOKEN_FIELD 20
++#define SQE_WRITE_ATOMICADD_RMT_ADDR_FIELD 24
+ #define WRITE_IMM_TOKEN_FIELD 56
+ #define WRITE_NOTIFY_TOKEN_FIELD 48
++#define WRITE_ATOMICADD_TOKEN_FIELD 32
++#define WRITE_ATOMICADD_DSGE_NUM 2
++#define SQE_CTL_ATOMICADD_LEN_L_BIT GENMASK(7, 0)
++#define SQE_CTL_ATOMICADD_LEN_H_BIT GENMASK(17, 8)
++#define SQE_CTL_ATOMICADD_LEN_BIT GENMASK(17, 0)
++#define WRITE_ATOMICADD_LEN_H_OFFSET 8
++#define SQE_CTL_ATOMICADD_TOKEN_ID_BIT GENMASK(24, 0)
+ #define SQE_NOTIFY_ADDR_FIELD 56
++#define SQE_ATOMICADD_ADDR_FIELD 40
+ #define SQE_NOTIFY_DATA_FIELD 64
+ #define SQE_ATOMIC_DATA_FIELD 64
++#define SQE_ATOMICADD_DATA_FIELD 48
++#define SQE_ATOMICADD_DATA_ADDR_FIELD 56
++
++#define UDMA_SQE_RMT_EID_SIZE 4
+ 
+ #define UDMA_ATOMIC_LEN_4 4
+ #define UDMA_ATOMIC_LEN_8 8
+diff --git a/src/urma/hw/udma/udma_u_ops.c b/src/urma/hw/udma/udma_u_ops.c
+index ce53d9d..205717c 100644
+--- a/src/urma/hw/udma/udma_u_ops.c
++++ b/src/urma/hw/udma/udma_u_ops.c
+@@ -158,6 +158,7 @@ static void udma_u_init_context(struct udma_u_context *udma_ctx,
+ 	udma_ctx->dump_aux_info = resp->dump_aux_info;
+ 	udma_ctx->jfr_sge = resp->jfr_sge;
+ 	udma_ctx->sq_reserved = resp->sq_reserved;
++	udma_ctx->atomic_add_en = resp->atomic_add_en;
+ 	udma_ctx->hugepage_enable = resp->hugepage_enable;
+ 	udma_ctx->sva_sep_mode_en = resp->sva_sep_mode_en;
+ }
+@@ -260,6 +261,7 @@ static urma_context_t *udma_u_create_context(urma_device_t *dev, uint32_t eid_in
+ 	}
+ 
+ 	udma_u_init_context(udma_ctx, &resp);
++	udma_ctx->gpuq_abi = resp.rsv1;
+ 
+ 	if (udma_u_alloc_db(&udma_ctx->urma_ctx, &udma_ctx->db)) {
+ 		UDMA_LOG_ERR("Failed to alloc jfc db.\n");

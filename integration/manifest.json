@@ -1,0 +1,102 @@
+{
+    "branch":  "integration/all-primitives",
+    "generated_at":  "2026-12-22",
+    "policy":  "All variants keep their individually validated implementation code; only path/header adjustments, unified provider ABI, and the hardware-ported quiet-loop fix are applied. Integration wrapper links all variant probes into one gpu_put_probe binary selected by GPUP_OP.",
+    "op_to_variant":  {
+                          "put":  "put_value",
+                          "put_value":  "put_value",
+                          "get":  "get",
+                          "signal_add":  "signal_add",
+                          "wait":  "wait",
+                          "quiet":  "quiet",
+                          "flush":  "flush",
+                          "wait_signal":  "wait_signal",
+                          "put_tail_add":  "put_tail_add"
+                      },
+    "variants":  {
+                     "put_value":  {
+                                       "ops":  [
+                                                   "put",
+                                                   "put_value"
+                                               ],
+                                       "path":  "integration/primitives/put_value",
+                                       "source_ref":  "feat/put_value",
+                                       "source_commit":  "7eaf3a91ad92d550e43b00536b86a7d5c319e2a0"
+                                   },
+                     "get":  {
+                                 "ops":  [
+                                             "get"
+                                         ],
+                                 "path":  "integration/primitives/get",
+                                 "source_ref":  "feat/get",
+                                 "source_commit":  "eb155f75586348560153d67018388f171a138231"
+                             },
+                     "signal_add":  {
+                                        "ops":  [
+                                                    "signal_add"
+                                                ],
+                                        "path":  "integration/primitives/signal_add",
+                                        "source_ref":  "feat/signal_add",
+                                        "source_commit":  "b97a16b53c48f2e46a302189a937443a1e518150"
+                                    },
+                     "wait":  {
+                                  "ops":  [
+                                              "wait"
+                                          ],
+                                  "path":  "integration/primitives/wait",
+                                  "source_ref":  "feat/wait",
+                                  "source_commit":  "8096ecf34eee7e964411dbb80a12ce3ed639f6d8"
+                              },
+                     "quiet":  {
+                                   "ops":  [
+                                               "quiet"
+                                           ],
+                                   "path":  "integration/primitives/quiet",
+                                   "source_ref":  "feat/quiet",
+                                   "source_commit":  "63478c40e77d197d8edb434113c5ea2578e52e1e",
+                                   "ported_fix":  "device quiet-loop settle-spin from origin/feat/flush-modified commit 3b9a877 (hardware-verified on flush)"
+                               },
+                     "flush":  {
+                                   "ops":  [
+                                               "flush"
+                                           ],
+                                   "path":  "integration/primitives/flush",
+                                   "source_ref":  "origin/feat/flush-modified",
+                                   "source_commit":  "3b9a877c8ea872a0b7b0d56332549029069e02f3",
+                                   "included_commits":  [
+                                                            "469d734",
+                                                            "c43120d",
+                                                            "3b9a877"
+                                                        ]
+                               },
+                     "wait_signal":  {
+                                         "ops":  [
+                                                     "wait_signal"
+                                                 ],
+                                         "path":  "integration/primitives/wait_signal",
+                                         "source_ref":  "feat/wait_signal",
+                                         "source_commit":  "7b613e62d89b552e2834ef7d854dc29a5ef12eae"
+                                     },
+                     "put_tail_add":  {
+                                          "ops":  [
+                                                      "put_tail_add"
+                                                  ],
+                                          "path":  "integration/primitives/put_tail_add",
+                                          "source_ref":  "feat/put_tail_add",
+                                          "source_commit":  "07106a68a9aaa4eeb0f0a800d9cac18aea750637"
+                                      }
+                 },
+    "observed_refs":  {
+                          "origin/feat/signal_add":  "b97a16b53c48f2e46a302189a937443a1e518150",
+                          "origin/feat/put_tail_add":  "07106a68a9aaa4eeb0f0a800d9cac18aea750637",
+                          "origin/feat/put_value":  "7eaf3a91ad92d550e43b00536b86a7d5c319e2a0",
+                          "origin/main":  "df424846777c63e3925d000a01c44fa832bfd38c",
+                          "origin/feat/quiet":  "63478c40e77d197d8edb434113c5ea2578e52e1e",
+                          "origin/feat/wait_signal":  "7b613e62d89b552e2834ef7d854dc29a5ef12eae",
+                          "origin/feat/get":  "eb155f75586348560153d67018388f171a138231",
+                          "origin/feat/flush-modified":  "3b9a877c8ea872a0b7b0d56332549029069e02f3",
+                          "origin/feat/flush":  "469d7341c87675f77ba4489eb0a17db17ae8b7a4",
+                          "origin/feat/put":  "dc03a88614134402f96aafa295a580916007797b",
+                          "origin/feat/wait":  "8096ecf34eee7e964411dbb80a12ce3ed639f6d8"
+                      }
+}

@@ -1,0 +1,317 @@
+diff --git a/urma/hw/udma/udma_common.h b/urma/hw/udma/udma_common.h
+index 9d7544b..7ad63cd 100644
+--- a/urma/hw/udma/udma_common.h
++++ b/urma/hw/udma/udma_common.h
+@@ -36,7 +36,9 @@ struct udma_dtu_pg_info {
+ 	int order;
+ };
+ 
++struct udma_gpu_queue_mem;
+ struct udma_jetty_queue {
++	struct udma_gpu_queue_mem *gpu_mem;
+ 	struct udma_buf buf;
+ 	void *kva_curr;
+ 	uint32_t id;
+diff --git a/urma/hw/udma/udma_ctx.c b/urma/hw/udma/udma_ctx.c
+index d143a33..e57ea67 100644
+--- a/urma/hw/udma/udma_ctx.c
++++ b/urma/hw/udma/udma_ctx.c
+@@ -13,6 +13,7 @@
+ #include "udma_cmd.h"
+ #include "udma_seg_tree.h"
+ #include "udma_ctx.h"
++#include "udma_gpu_queue.h"
+ 
+ static int udma_init_ctx_resp(struct udma_dev *dev, struct ubcore_udrv_priv *udrv_data, bool dtu_en)
+ {
+@@ -27,6 +28,7 @@ static int udma_init_ctx_resp(struct udma_dev *dev, struct ubcore_udrv_priv *udr
+ 		return -EINVAL;
+ 	}
+ 
++	resp.rsv1 = udma_gpu_queue_enabled() && !dtu_en && dev->caps.cqe_size == 64 ? UDMA_GPUQ_ABI : 0;
+ 	resp.cqe_size = dev->caps.cqe_size;
+ 	resp.dwqe_enable = !!(dev->caps.feature & UDMA_CAP_FEATURE_DIRECT_WQE);
+ 	resp.reduce_enable = !!(dev->caps.feature & UDMA_CAP_FEATURE_REDUCE);
+diff --git a/urma/hw/udma/udma_gpu_p2p.c b/urma/hw/udma/udma_gpu_p2p.c
+index 60a40f8..2047dff 100644
+--- a/urma/hw/udma/udma_gpu_p2p.c
++++ b/urma/hw/udma/udma_gpu_p2p.c
+@@ -384,3 +384,123 @@ void udma_gpu_unpin_seg_pages(struct udma_segment *seg)
+ 
+ 	seg->is_gpu_seg = false;
+ }
++
++/* Experimental GPU SQ/CQ mapping, using the existing physical-SG path. */
++#include <linux/iommu.h>
++#include <linux/list.h>
++#include <linux/log2.h>
++#include <linux/ummu_core.h>
++#include "udma_common.h"
++#include "udma_gpu_queue.h"
++static bool gpu_queue_experimental;
++module_param(gpu_queue_experimental, bool, 0600);
++MODULE_PARM_DESC(gpu_queue_experimental, "Experimental GPU SQ/CQ; requires physical-SG UMMU kernel");
++struct udma_gpu_queue_mem {
++    struct udma_gpu_p2p_pin pin;
++    const struct udma_gpu_p2p_ops *ops;
++    struct mm_struct *mm;
++    unsigned int tid;
++    atomic_t revoked;
++    struct list_head node;
++};
++static LIST_HEAD(gpu_queue_mappings);
++static DEFINE_MUTEX(gpu_queue_map_lock);
++bool udma_gpu_queue_enabled(void) { return gpu_queue_experimental; }
++static int udma_gpu_queue_invalidated(void *arg)
++{
++    struct udma_gpu_queue_mem *m = arg;
++    atomic_set(&m->revoked, 1);
++    /* Vendor callback context is not documented here: no sleeping teardown.
++     * Early free/reset is unsupported. Normal path destroys UDMA queues FIRST.
++     * This diagnostic does not claim to stop DMA or make revocation safe. */
++    pr_err_ratelimited("GPUQ_REVOKED tid=%u va=%llx: platform quiescence required\n",
++                       m->tid, m->pin.gpu_va);
++    return 0;
++}
++int udma_gpu_queue_map(struct udma_dev *dev, unsigned int tid,
++                      unsigned long long va, unsigned int bytes,
++                      struct udma_gpu_queue_mem **out)
++{
++    struct udma_gpu_queue_mem *m, *it;
++    struct scatterlist *sg;
++    unsigned int i;
++    u64 covered = 0;
++    int ret;
++    *out = NULL;
++    if (!gpu_queue_experimental || !current->mm) return -EOPNOTSUPP;
++    if (!va || !bytes || bytes > 4 * 1024 * 1024 ||
++        !IS_ALIGNED(va, PAGE_SIZE) || !IS_ALIGNED(bytes, PAGE_SIZE) ||
++        va + bytes < va) return -EINVAL;
++    m = kzalloc(sizeof(*m), GFP_KERNEL);
++    if (!m) return -ENOMEM;
++    m->ops = udma_gpu_p2p_ops_get_selected(dev->dev);
++    if (IS_ERR(m->ops)) { ret = PTR_ERR(m->ops); goto free_m; }
++    if (m->ops->vendor != UDMA_GPU_VENDOR_METAX) { ret = -EOPNOTSUPP; goto put_ops; }
++    m->mm = current->mm;
++    mmgrab(m->mm);
++    m->tid = tid;
++    atomic_set(&m->revoked, 0);
++    ret = m->ops->pin(va, bytes, udma_gpu_queue_invalidated, m, &m->pin);
++    if (ret) goto put_mm;
++    if (m->pin.gpu_va != va || m->pin.mapped_size != bytes ||
++        !m->pin.sgt.sgl || !m->pin.sgt.nents) { ret = -EINVAL; goto unpin; }
++    for_each_sg(m->pin.sgt.sgl, sg, m->pin.sgt.nents, i) {
++        if (sg_page(sg) || !sg_dma_len(sg) ||
++            !IS_ALIGNED(sg_dma_address(sg), PAGE_SIZE) ||
++            !IS_ALIGNED(sg_dma_len(sg), PAGE_SIZE)) { ret = -EINVAL; goto unpin; }
++        covered += sg_dma_len(sg);
++    }
++    if (covered != bytes) { ret = -EINVAL; goto unpin; }
++    mutex_lock(&gpu_queue_map_lock);
++    list_for_each_entry(it, &gpu_queue_mappings, node) {
++        if (it->mm == m->mm && it->tid == tid &&
++            va < it->pin.gpu_va + it->pin.mapped_size && it->pin.gpu_va < va + bytes) {
++            ret = -EEXIST; goto unlock;
++        }
++    }
++    if (atomic_read(&m->revoked)) { ret = -EIO; goto unlock; }
++    ret = udma_ioummu_map_phys_sg(tid, UMMU_INVALID_TID, IOMMU_READ | IOMMU_WRITE,
++                                va, &m->pin.sgt, m->mm);
++    if (ret) goto unlock;
++    list_add(&m->node, &gpu_queue_mappings);
++    mutex_unlock(&gpu_queue_map_lock);
++    dev_info(dev->dev, "GPUQ_MAP abi=%x tid=%u va=%llx bytes=%u first_pa=%llx\n",
++             UDMA_GPUQ_ABI, tid, va, bytes, (u64)sg_dma_address(m->pin.sgt.sgl));
++    *out = m;
++    return 0;
++unlock:
++    mutex_unlock(&gpu_queue_map_lock);
++unpin:
++    m->ops->unpin(m->pin.handle, m->pin.gpu_va, atomic_read(&m->revoked));
++    sg_free_table(&m->pin.sgt);
++put_mm:
++    mmdrop(m->mm);
++put_ops:
++    module_put(m->ops->owner);
++free_m:
++    kfree(m);
++    return ret;
++}
++int udma_gpu_queue_unmap(struct udma_gpu_queue_mem **ptr)
++{
++    struct udma_gpu_queue_mem *m = *ptr;
++    int ret;
++    if (!m) return 0;
++    mutex_lock(&gpu_queue_map_lock);
++    ret = udma_ioummu_unmap_phys_sg(m->tid, UMMU_INVALID_TID,
++                                  m->pin.gpu_va, m->pin.mapped_size, m->mm);
++    if (ret) {
++        pr_err("GPUQ_UNMAP_FAILED ret=%d tid=%u: resources retained, DO NOT reuse VRAM; platform recovery required\n", ret, m->tid);
++        mutex_unlock(&gpu_queue_map_lock);
++        return ret;
++    }
++    list_del(&m->node);
++    mutex_unlock(&gpu_queue_map_lock);
++    m->ops->unpin(m->pin.handle, m->pin.gpu_va, atomic_read(&m->revoked));
++    sg_free_table(&m->pin.sgt);
++    mmdrop(m->mm);
++    module_put(m->ops->owner);
++    kfree(m);
++    *ptr = NULL;
++    return 0;
++}
+diff --git a/urma/hw/udma/udma_jfc.c b/urma/hw/udma/udma_jfc.c
+index 99d3d7a..bb0326a 100644
+--- a/urma/hw/udma/udma_jfc.c
++++ b/urma/hw/udma/udma_jfc.c
+@@ -19,6 +19,7 @@
+ #include "udma_db.h"
+ #include <ub/urma/udma/udma_ctl.h>
+ #include "udma_jfc.h"
++#include "udma_gpu_queue.h"
+ 
+ static void udma_construct_jfc_ctx(struct udma_dev *dev,
+ 				   struct udma_jfc *jfc,
+@@ -173,8 +174,17 @@ static int udma_alloc_u_cq(struct udma_dev *dev, struct udma_create_jfc_ucmd *uc
+ 		return ret;
+ 	}
+ 	jfc->dtu_en = ucmd->dtu_en;
+-	jfc->buf.entry_size = dev->caps.cqe_size;
+-	if (jfc->dtu_en) {
++    jfc->buf.entry_size = dev->caps.cqe_size;
++    if (ucmd->rsv1 == UDMA_GPUQ_ABI) {
++        if (jfc->mode || jfc->dtu_en || ucmd->is_hugepage ||
++            jfc->buf.entry_size != 64 || !is_power_of_2(jfc->buf.entry_cnt)) goto err_get_buf_page;
++        ret = udma_gpu_queue_map(dev, jfc->tid, jfc->buf.addr,
++                                  jfc->buf.len, &jfc->gpu_mem);
++        if (ret) goto err_get_buf_page;
++        jfc->gpu_queue = true;
++        return 0;
++    }
++    if (jfc->dtu_en) {
+ 		ret = udma_dtu_uva_remap(dev, &jfc->buf, &jfc->dtu_pg_info);
+ 		if (ret) {
+ 			dev_err(dev->dev, "failed to remap CQ, ret = %d.\n", ret);
+@@ -227,6 +237,11 @@ static int udma_alloc_k_cq(struct udma_dev *dev, struct udma_jfc *jfc)
+ 
+ static void udma_free_cq(struct udma_dev *dev, struct udma_jfc *jfc)
+ {
++    if (jfc->gpu_queue) {
++        if (jfc->gpu_mem && udma_gpu_queue_unmap(&jfc->gpu_mem)) return;
++        udma_put_sw_db(jfc->ctx, jfc->db.db_addr);
++        return;
++    }
+ 	if (jfc->mode != UDMA_NORMAL_JFC_TYPE)
+ 		return;
+ 	if (jfc->buf.kva) {
+@@ -1200,6 +1215,11 @@ int udma_deactive_jfc(struct ubcore_jfc *ubcore_jfc, struct ubcore_udata *udata)
+ 	ret = udma_destroy_and_flush_jfc(dev, ujfc->jfcn);
+ 	if (ret)
+ 		return ret;
++    if (ujfc->gpu_mem) {
++        ret = udma_gpu_queue_unmap(&ujfc->gpu_mem);
++        if (ret) return ret;
++    }
++
+ 
+ 	if (refcount_dec_and_test(&ujfc->event_refcount))
+ 		complete(&ujfc->event_comp);
+@@ -1241,6 +1261,11 @@ int udma_destroy_jfc(struct ubcore_jfc *jfc)
+ 	ret = udma_destroy_and_flush_jfc(dev, ujfc->jfcn);
+ 	if (ret)
+ 		return ret;
++    if (ujfc->gpu_mem) {
++        ret = udma_gpu_queue_unmap(&ujfc->gpu_mem);
++        if (ret) return ret;
++    }
++
+ 
+ 	xa_lock_irqsave(&dev->jfc_table.xa, flags);
+ 	__xa_erase(&dev->jfc_table.xa, ujfc->jfcn);
+diff --git a/urma/hw/udma/udma_jfc.h b/urma/hw/udma/udma_jfc.h
+index b032845..de9f68c 100644
+--- a/urma/hw/udma/udma_jfc.h
++++ b/urma/hw/udma/udma_jfc.h
+@@ -56,8 +56,11 @@ enum udma_jfc_bind_type {
+ 	UDMA_RECV_JFC,
+ };
+ 
++struct udma_gpu_queue_mem;
+ struct udma_jfc {
+ 	struct ubcore_jfc base;
++	struct udma_gpu_queue_mem *gpu_mem;
++	bool gpu_queue;
+ 	struct udma_context *ctx;
+ 	uint32_t jfcn;
+ 	uint32_t ceqn;
+diff --git a/urma/hw/udma/udma_jfs.c b/urma/hw/udma/udma_jfs.c
+index ae34ea5..7c21331 100644
+--- a/urma/hw/udma/udma_jfs.c
++++ b/urma/hw/udma/udma_jfs.c
+@@ -19,6 +19,7 @@
+ #include "udma_segment.h"
+ #include "udma_jfc.h"
+ #include "udma_jfs.h"
++#include "udma_gpu_queue.h"
+ 
+ static bool udma_check_vma(struct udma_dev *dev, struct vm_area_struct *vma)
+ {
+@@ -61,6 +62,7 @@ static void udma_u_free_sq_buf(struct udma_dev *dev, struct udma_jetty_queue *sq
+ 
+ void udma_free_sq_buf(struct udma_dev *dev, struct udma_jetty_queue *sq)
+ {
++	if (sq->gpu_mem) { udma_gpu_queue_unmap(&sq->gpu_mem); return; }
+ 	if (is_support_ccu_jetty(dev, sq) || sq->buf.kva) {
+ 		if (!sq->cstm)
+ 			udma_k_free_buf(dev, &sq->buf, true);
+@@ -234,8 +236,14 @@ int udma_alloc_u_sq_buf(struct udma_dev *dev, struct udma_jetty_queue *sq,
+ 	sq->buf.entry_cnt = ucmd->buf_len >> WQE_BB_SIZE_SHIFT;
+ 	sq->buf.addr = ucmd->buf_addr;
+ 	sq->buf.len = ucmd->buf_len;
+-	sq->dtu_en = ucmd->dtu_en;
+-	if (sq->non_pin) {
++    sq->dtu_en = ucmd->dtu_en;
++    if (ucmd->rsv1 == UDMA_GPUQ_ABI) {
++        if (sq->dtu_en || ucmd->is_hugepage || !sq->non_pin ||
++            ucmd->sqe_bb_cnt != 1 || !is_power_of_2(sq->buf.entry_cnt)) return -EINVAL;
++        return udma_gpu_queue_map(dev, sq->udma_ctx->tid, sq->buf.addr,
++                                  sq->buf.len, &sq->gpu_mem);
++    }
++    if (sq->non_pin) {
+ 		if (dev->caps.sva_sep_mode_en) {
+ 			dev_err(dev->dev, "separate mode not support non-pin.\n");
+ 			ret = -EINVAL;
+@@ -734,6 +742,15 @@ int udma_deactive_jfs(struct ubcore_jfs *jfs, struct ubcore_udata *udata)
+ 		return ret;
+ 	}
+ 
++    if (ujfs->sq.gpu_mem) {
++        /* Hardware context has been destroyed. Failed unmap must reach user. */
++        ujfs->sq.state = UBCORE_JETTY_STATE_RESET;
++        ret = udma_gpu_queue_unmap(&ujfs->sq.gpu_mem);
++        if (ret) {
++            udma_open_ue_rx_with_retry(dev, true, true, false, 0);
++            return ret;
++        }
++    }
+ 	udma_free_jfs_detail(jfs);
+ 	udma_open_ue_rx_with_retry(dev, true, true, false, 0);
+ 	ujfs->sq.activated = false;
+diff --git a/urma/hw/udma/udma_gpu_queue.h b/urma/hw/udma/udma_gpu_queue.h
+new file mode 100644
+--- /dev/null
++++ b/urma/hw/udma/udma_gpu_queue.h
+@@ -0,0 +1,13 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++#ifndef UDMA_GPU_QUEUE_H
++#define UDMA_GPU_QUEUE_H
++/* Private ABI marker in reserved words. Existing command sizes unchanged. */
++#define UDMA_GPUQ_ABI 0x47515131U
++struct udma_gpu_queue_mem;
++struct udma_dev;
++bool udma_gpu_queue_enabled(void);
++int udma_gpu_queue_map(struct udma_dev *dev, unsigned int tid,
++                      unsigned long long va, unsigned int bytes,
++                      struct udma_gpu_queue_mem **out);
++int udma_gpu_queue_unmap(struct udma_gpu_queue_mem **mem);
++#endif

@@ -2,6 +2,10 @@
 
 用于在 UCCL-EP 之外逐个验证 URMA/GDA 通信原语的实验仓。首个原语是 `put`；代码仍处于目标硬件验证阶段。
 
+## 集成分支（`integration/all-primitives`）
+
+`integration/all-primitives` 分支把 9 个原语的已验证实现收拢到同一分支，提供统一探针入口、统一 provider 补丁、离线回归和上游新分支监控。入口文档见 [`integration/README.md`](integration/README.md)，最终目标机验收手册见 [`integration/VERIFY_ALL.md`](integration/VERIFY_ALL.md)。该分支不修改 `main` 或各独立 `feat/*` 分支。
+
 ## 分支约定
 
 - `main`：可复用的实验基线、构建脚本和说明。当前基线是 GPU 写显存 SQ/CQ、CPU 通过 URMA provider 敲门铃。
