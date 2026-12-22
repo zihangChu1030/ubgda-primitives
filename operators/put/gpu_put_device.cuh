@@ -47,6 +47,12 @@ __device__ static inline int gpup_quiet_loop(const uint32_t *cq, gpuq_state *s,
         if (s) s->op_status = GPUP_QUIET_ERROR;
         return 1;
     }
+    /* PATCHED_SETTLE_SPIN: on this platform the GPU does not snoop UDMA
+     * CQE writes into VRAM. Reading a CQE slot before the hardware write
+     * lands caches a stale zero line that never updates, so the first read
+     * of each new slot must be delayed until the CQE has certainly landed
+     * (~100us spin). */
+    uint32_t settle = 1u;
     for (uint32_t poll = 0; poll < poll_limit; poll++) {
         if (s->sq_ci == s->pi) {
             s->op_status = GPUP_QUIET_DONE;
@@ -55,8 +61,16 @@ __device__ static inline int gpup_quiet_loop(const uint32_t *cq, gpuq_state *s,
         }
         volatile const uint32_t *src = cq + (s->cq_ci & (depth - 1u)) * 16u;
         uint32_t c[16];
+        if (settle) {
+            settle = 0u;
+            unsigned long long t0 = clock64();
+            while (clock64() - t0 < 200000ULL) {}
+        }
         c[0] = src[0];
         if (((c[0] >> 2) & 1u) == ((s->cq_ci / depth) & 1u)) continue;
+        __threadfence_system();
+        for (unsigned j = 1; j < 16; j++) c[j] = src[j];
+        settle = 1u;
         __threadfence_system();
         for (unsigned j = 1; j < 16; j++) c[j] = src[j];
         int r = gpuq_consume(s, c, depth, jfs_id);
