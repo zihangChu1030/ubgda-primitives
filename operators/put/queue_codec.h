@@ -18,6 +18,7 @@ struct gpuq_wire_params {
 struct gpuq_state {
     uint32_t pi, sq_ci, cq_ci, error;
     uint32_t last_cqe[16];
+    uint32_t wait_status; /* device-origin wait_signal status */
 };
 GPUQ_HD static inline void gpuq_encode(uint32_t w[16], const struct gpuq_wire_params *p,
                                       uint32_t pi, uint32_t depth, uint32_t index,

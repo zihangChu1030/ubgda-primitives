@@ -10,7 +10,7 @@
 | `put_value` | DeepEP `gin.put_value` | 把一个 32-bit 值作为 inline WRITE 数据发到远端；验证 inline WQE，不把它当作 atomic | `feat/put_value` | 本文档定义验收；device WQE/runner 尚待实现 |
 | `signal_add` | UCCL-EP `atomic_nonfetch_add`、GIN `red_add_rel` | 多个发送方对同一远端计数器做无丢失的原子加，并确认能力/内存序 | `feat/signal_add` | 本文档定义验收；atomic WQE/runner 尚待实现 |
 | `wait` | DeepEP `gin.wait(request)` | GPU 等待一个异步通信 request 的本地完成；返回后 request 资源可按 contract 回收 | `feat/wait` | 本文档定义验收；request/设备端完成接口尚待实现 |
-| `wait_signal` | DeepEP `gin.waitSignal` / UCCL-EP 接收计数轮询 | GPU 等远端 signal/计数达到指定 sequence，之后按 acquire 语义读 payload | `feat/wait_signal` | 本文档定义验收；设备端 signal polling 尚待实现 |
+| `wait_signal` | DeepEP `gin.waitSignal` / UCCL-EP 接收计数轮询 | GPU 等远端 signal/计数达到指定 sequence，之后按 acquire 语义读 payload | `feat/wait_signal` | 已补 GPU bounded poll/acquire、host_map 与 sender payload+signal put、receiver GPU+CPU 校验；未实机验证 |
 | `quiet` | UCCL-GIN `quiet` | 对某条发送队列排空先前请求；返回后本地 source buffer 可复用 | `feat/quiet` | 本文档定义验收；设备端 CQ drain 尚待实现 |
 | `flush` | DeepEP `gin.flush` / UCCL-GIN `flush` | 一个 GPU cooperative group 排空其负责的所有队列 | `feat/flush` | 本文档定义验收；多队列 cooperative 路径尚待实现 |
 | `put_tail_add` | UCCL-GIN `put_tail_add` | payload WRITE 与远端计数更新能否有序融合为一个硬件请求 | `feat/put_tail_add` | 可选优化；必须等 `put` 和 `signal_add` 独立通过 |

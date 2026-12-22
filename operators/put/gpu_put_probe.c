@@ -33,6 +33,10 @@ static urma_target_seg_t *payload_seg;
 static uint64_t payload_va;
 static bool pending;
 static unsigned depth=1024, src_offset, dst_offset, bytes=64;
+static bool op_ws;
+static unsigned signal_offset, signal_src_offset=512, signal_value=1;
+static unsigned ws_polls=20000000u, ws_polls_neg=1000u;
+static void *mapped_host;
 static uint64_t now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -128,7 +132,7 @@ static int create_gpu_queues(perftest_context_t *ctx,const perftest_config_t *cf
     backend_lib=dlopen(path,RTLD_NOW|RTLD_LOCAL);
     if (!backend_lib) { fprintf(stderr,"dlopen: %s\n",dlerror()); return 2; }
     dl_iterate_phdr(show_library,NULL);
-    gpup_get_api_fn get=(gpup_get_api_fn)dlsym(backend_lib,"gpup_get_backend_v1");
+    gpup_get_api_fn get=(gpup_get_api_fn)dlsym(backend_lib,"gpup_get_backend_v2");
     if (!get || !(backend=get()) || backend->abi!=GPUP_BACKEND_ABI) return 2;
     uint64_t sq=0,cq=0;
     if (backend->open(cfg->gpu_dev_id,depth,&backend_handle,&sq,&cq,&payload_va)) return 2;
@@ -171,6 +175,20 @@ static int create_gpu_queues(perftest_context_t *ctx,const perftest_config_t *cf
         return 2;
     }
     fprintf(stderr,"GPUP_READY source=VRAM gpu_db=0x%"PRIx64"\n",gpu_db);
+    return 0;
+}
+static int load_backend_only(unsigned gpu_dev_id) {
+    const char *path=getenv("GPUP_BACKEND");
+    if (!path) path="./libgpu_put_backend.so";
+    backend_lib=dlopen(path,RTLD_NOW|RTLD_LOCAL);
+    if (!backend_lib) { fprintf(stderr,"dlopen: %s\n",dlerror()); return 2; }
+    gpup_get_api_fn get=(gpup_get_api_fn)dlsym(backend_lib,"gpup_get_backend_v2");
+    if (!get || !(backend=get()) || backend->abi!=GPUP_BACKEND_ABI) return 2;
+    uint64_t sq=0,cq=0,payload=0;
+    if (backend->open(gpu_dev_id,depth,&backend_handle,&sq,&cq,&payload)) {
+        fprintf(stderr,"BLOCKED_GPU: wait_signal receiver backend open failed (needs target GPU)\n");
+        return 2;
+    }
     return 0;
 }
 static int destroy_gpu_queues(urma_context_t *ctx) {
@@ -238,7 +256,219 @@ static int payload_check(perftest_context_t *ctx,unsigned window,bool changed,bo
     }
     return 0;
 }
+static unsigned get_env_u32(const char *name,unsigned fallback) {
+    const char *s=getenv(name); if (!s) return fallback;
+    char *end=NULL; errno=0; unsigned long v=strtoul(s,&end,0);
+    if (errno || !*s || *end || v>0xffffffffUL) {
+        fprintf(stderr,"Invalid %s\n",name); exit(2);
+    }
+    return (unsigned)v;
+}
+static int ws_initial_check(perftest_context_t *ctx,unsigned window,bool report) {
+    volatile unsigned char *p=ctx->local_buf[0];
+    __sync_synchronize();
+    for (size_t n=0;n<window+2u*GUARD;n++) {
+        unsigned char want=0xcc;
+        if (n>=GUARD && n<GUARD+window) {
+            unsigned off=(unsigned)n-GUARD;
+            want=(off>=signal_offset && off-signal_offset<4u) ? 0x00 : 0xa5;
+        }
+        if (p[n]!=want) {
+            if (report) fprintf(stderr,"GPUP_WS_INITIAL_MISMATCH offset=%zu got=%02x want=%02x\n",
+                                n,(unsigned)p[n],want);
+            return 1;
+        }
+    }
+    return 0;
+}
+static int ws_final_check(perftest_context_t *ctx,unsigned window,bool report) {
+    volatile unsigned char *p=ctx->local_buf[0];
+    __sync_synchronize();
+    for (size_t n=0;n<window+2u*GUARD;n++) {
+        unsigned char want=0xcc;
+        if (n>=GUARD && n<GUARD+window) {
+            unsigned off=(unsigned)n-GUARD;
+            if (off>=dst_offset && off-dst_offset<bytes)
+                want=gpup_pattern(src_offset+off-dst_offset);
+            else if (off>=signal_offset && off-signal_offset<4u)
+                want=(unsigned char)((signal_value>>(8u*(off-signal_offset)))&0xffu);
+            else want=0xa5;
+        }
+        if (p[n]!=want) {
+            if (report) fprintf(stderr,"GPUP_WS_FINAL_MISMATCH offset=%zu got=%02x want=%02x\n",
+                                n,(unsigned)p[n],want);
+            return 1;
+        }
+    }
+    return 0;
+}
+static int ws_local_test(void) {
+    void *buf=NULL;
+    if (posix_memalign(&buf,4096,4096)) return 1;
+    memset(buf,0,4096);
+    uint64_t gpu=0; uint32_t off=0,status=0;
+    int rc=0;
+    if (backend->host_map(backend_handle,buf,4096,&gpu,&off)) { free(buf); return 1; }
+    if (backend->wait_signal_start(backend_handle,gpu,1u,ws_polls_neg,0,0,0,0) ||
+        backend->wait_signal_end(backend_handle,&status)) rc=1;
+    else if (status!=GPUP_WAIT_SIGNAL_TIMEOUT) {
+        fprintf(stderr,"GPUP_WS_LOCAL_TIMEOUT_UNEXPECTED status=%u\n",status); rc=1;
+    }
+    if (!rc && backend->wait_signal_start(backend_handle,gpu,1u,ws_polls,0,0,0,0)) rc=1;
+    if (!rc) {
+        usleep(5000);
+        *(volatile uint32_t *)buf=1u;
+        __sync_synchronize();
+        if (backend->wait_signal_end(backend_handle,&status)) rc=1;
+        else if (status!=GPUP_WAIT_SIGNAL_DONE) {
+            fprintf(stderr,"GPUP_WS_LOCAL_DONE_UNEXPECTED status=%u\n",status); rc=1;
+        }
+    }
+    if (backend->host_unmap(backend_handle,buf)) rc=1;
+    free(buf);
+    if (rc) fprintf(stderr,"GPUP_WS_LOCAL_TEST_FAILED\n");
+    return rc;
+}
+static int ws_send_put(perftest_context_t *ctx,perftest_config_t *cfg,
+                       const struct gpup_request *put,const uint32_t expected[16],
+                       uint32_t want_pi,uint32_t want_sq_ci,uint32_t want_cq_ci,
+                       struct gpuq_state *state) {
+    (void)ctx;
+    uint32_t wqe[16]={0};
+    int rc=backend->put(backend_handle,put,state,wqe);
+    if (!rc && (state->pi!=want_pi || state->sq_ci!=want_sq_ci ||
+                state->cq_ci!=want_cq_ci || memcmp(wqe,expected,64))) {
+        fprintf(stderr,"GPUP_WQE_MISMATCH pi=%u sq_ci=%u cq_ci=%u\n",
+                state->pi,state->sq_ci,state->cq_ci);
+        for (unsigned i=0;i<16;i++)
+            fprintf(stderr,"dw%02u gpu=%08x cpu=%08x\n",i,wqe[i],expected[i]);
+        return 1;
+    }
+    uint64_t end=now_ms()+TIMEOUT_MS;
+    while (!rc && state->sq_ci!=state->pi && now_ms()<end) {
+        rc=backend->poll(backend_handle,objects.jfs_id,state); usleep(1000);
+    }
+    if (!rc && state->sq_ci!=state->pi) {
+        fprintf(stderr,"GPUP_CQE_TIMEOUT pi=%u sq_ci=%u cq_ci=%u\n",
+                state->pi,state->sq_ci,state->cq_ci);
+        return 1;
+    }
+    if (!rc) {
+        struct gpuq_request r=request(GPUQ_RECONCILE); struct gpuq_response o;
+        r.pi=state->pi; rc=ctl(ctx->urma_ctx,&r,&o);
+        if (!rc) {
+            r=request(GPUQ_ACK); r.pi=state->pi; r.ci=state->cq_ci;
+            rc=ctl(ctx->urma_ctx,&r,&o);
+        }
+    }
+    (void)cfg;
+    return rc;
+}
+static int experiment_ws(perftest_context_t *ctx,perftest_config_t *cfg,bool create_only) {
+    bool sender=cfg->comm.server_ip!=NULL;
+    unsigned mode=2u;
+    int fd=cfg->comm.sock_fd[0],rc=0;
+    struct gpuq_state state={0};
+    uint32_t exp_payload[16]={0},exp_signal[16]={0},base[16]={0};
+    uint64_t need=(uint64_t)cfg->size+2u*GUARD;
+    if (need>ctx->buf_size || src_offset>cfg->size || dst_offset>cfg->size ||
+        signal_offset>cfg->size || signal_src_offset>cfg->size ||
+        bytes>cfg->size-src_offset || bytes>cfg->size-dst_offset ||
+        4u>cfg->size-signal_offset || 4u>cfg->size-signal_src_offset ||
+        !(dst_offset+bytes<=signal_offset || signal_offset+4u<=dst_offset) ||
+        !(src_offset+bytes<=signal_src_offset || signal_src_offset+4u<=src_offset)) {
+        fprintf(stderr,"GPUP_WS_INVALID_WINDOW: size=%u src=%u dst=%u bytes=%u sig=%u sig_src=%u\n",
+                cfg->size,src_offset,dst_offset,bytes,signal_offset,signal_src_offset);
+        rc=2;
+    }
+    if (agree(fd,1,mode,rc)) return 2;
+    uint32_t local[7]={htonl(src_offset),htonl(dst_offset),htonl(bytes),
+                       htonl(cfg->size),htonl(create_only),htonl(signal_offset),
+                       htonl(signal_value)},remote[7];
+    if (send_all(fd,local,sizeof(local)) || recv_all(fd,remote,sizeof(remote)) ||
+        memcmp(local,remote,sizeof(local))) return 2;
+    if (sender) rc=create_gpu_queues(ctx,cfg);
+    else rc=load_backend_only(cfg->gpu_dev_id);
+    if (agree(fd,2,mode,rc)) return 2;
+    if (create_only) { puts("PASS_GPUP_CREATE: GPU wait_signal resources ready; no remote signal yet"); return 0; }
+    if (sender) {
+        rc=backend->init_payload(backend_handle,cfg->size);
+        uint32_t sv=signal_value;
+        if (!rc) rc=backend->write_payload(backend_handle,GUARD+signal_src_offset,&sv,4u);
+        if (rc) hold("GPU payload initializer/write may still access VRAM");
+    } else {
+        receiver_init(ctx,cfg->size);
+        memset((unsigned char *)ctx->local_buf[0]+GUARD+signal_offset,0,4u);
+        __sync_synchronize();
+    }
+    if (agree(fd,10,mode,rc)) return 2;
+    if (sender) {
+        rc=golden(ctx,64,0,0,0,base);
+        if (!rc) rc=golden(ctx,bytes,src_offset,dst_offset,0,exp_payload);
+        if (!rc) rc=golden(ctx,4u,signal_src_offset,signal_offset,1u,exp_signal);
+        if (!rc) {
+            rc=backend->poll(backend_handle,objects.jfs_id,&state);
+            if (rc) hold("GPU CQ preflight may still access VRAM");
+        }
+        if (!rc && (state.pi || state.sq_ci || state.cq_ci)) rc=1;
+    } else rc=ws_initial_check(ctx,cfg->size,true);
+    if (agree(fd,11,mode,rc)) return 2;
+    usleep(50000);
+    if (!sender) {
+        if (!rc) rc=ws_local_test();
+        if (!rc) rc=ws_initial_check(ctx,cfg->size,true);
+    }
+    if (agree(fd,12,mode,rc)) return 2;
+    if (!sender) {
+        if (!rc) {
+            uint64_t gpu=0; uint32_t off=0;
+            rc=backend->host_map(backend_handle,ctx->local_buf[0],(uint32_t)need,&gpu,&off);
+            if (!rc) {
+                mapped_host=ctx->local_buf[0];
+                rc=backend->wait_signal_start(backend_handle,gpu+GUARD+signal_offset,
+                                              signal_value,ws_polls,gpu+GUARD,
+                                              dst_offset,bytes,src_offset);
+            }
+        }
+    }
+    if (agree(fd,13,mode,rc)) return 2;
+    if (sender) {
+        pending=true;
+        struct gpup_request put={0};
+        params_from_golden(&put.base,base,64);
+        put.src_offset=src_offset; put.dst_offset=dst_offset;
+        put.bytes=bytes; put.window_bytes=cfg->size;
+        rc=ws_send_put(ctx,cfg,&put,exp_payload,1u,0u,0u,&state);
+        if (!rc) {
+            struct gpup_request sig={0};
+            params_from_golden(&sig.base,base,64);
+            sig.src_offset=signal_src_offset; sig.dst_offset=signal_offset;
+            sig.bytes=4u; sig.window_bytes=cfg->size;
+            rc=ws_send_put(ctx,cfg,&sig,exp_signal,2u,1u,1u,&state);
+        }
+        if (rc) hold("GPU wait_signal producer put failed; no CPU rescue");
+        pending=false;
+    }
+    if (agree(fd,14,mode,rc)) { if (sender && rc) hold("wait_signal peer failed"); return 1; }
+    if (!sender) {
+        uint32_t st=GPUP_WAIT_SIGNAL_ERROR;
+        if (!rc) rc=backend->wait_signal_end(backend_handle,&st);
+        if (!rc && st!=GPUP_WAIT_SIGNAL_DONE) {
+            fprintf(stderr,"GPUP_WS_WAIT_UNEXPECTED status=%u\n",st); rc=1;
+        }
+        if (!rc) rc=ws_final_check(ctx,cfg->size,true);
+        if (mapped_host) {
+            if (backend->host_unmap(backend_handle,mapped_host)) rc=1;
+            mapped_host=NULL;
+        }
+    }
+    if (agree(fd,15,mode,rc)) return 1;
+    printf("PASS_GPU_WAIT_SIGNAL: payload bytes=%u src_offset=%u dst_offset=%u signal_offset=%u value=%u polls=%u GPU_WAIT=1\n",
+           bytes,src_offset,dst_offset,signal_offset,signal_value,ws_polls);
+    return 0;
+}
 static int experiment(perftest_context_t *ctx,perftest_config_t *cfg,bool create_only) {
+    if (op_ws) return experiment_ws(ctx,cfg,create_only);
     bool sender=cfg->comm.server_ip!=NULL;
     int fd=cfg->comm.sock_fd[0],rc=0;
     struct gpuq_state state={0};
@@ -333,10 +563,19 @@ int main(int argc,char **argv) {
 #if !defined(__aarch64__) || __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
     fprintf(stderr,"Requires little-endian AArch64 target\n"); return 2;
 #endif
+    const char *op=getenv("GPUP_OP");
+    if (!op || !strcmp(op,"put")) op_ws=false;
+    else if (!strcmp(op,"wait_signal")) op_ws=true;
+    else { fprintf(stderr,"GPUP_OP must be put or wait_signal\n"); return 2; }
     depth=get_env("GPUQ_DEPTH",1024,1024,4096);
     src_offset=get_env("GPUP_SRC_OFFSET",0,0,1024);
-    dst_offset=get_env("GPUP_DST_OFFSET",0,0,1024);
+    dst_offset=get_env("GPUP_DST_OFFSET",op_ws?64u:0u,0,1024);
     bytes=get_env("GPUP_BYTES",64,1,1024);
+    signal_offset=get_env("GPUP_SIGNAL_OFFSET",0,0,1024);
+    signal_src_offset=get_env("GPUP_SIGNAL_SRC_OFFSET",512,0,1024);
+    signal_value=get_env_u32("GPUP_SIGNAL_VALUE",1);
+    ws_polls=get_env("GPUP_WAIT_SIGNAL_POLLS",20000000,1,1000000000);
+    ws_polls_neg=get_env("GPUP_WAIT_SIGNAL_POLLS_NEG",1000,1,1000000000);
     if (depth&(depth-1)) return 2;
     signal(SIGPIPE,SIG_IGN);
     perftest_context_t ctx={0}; perftest_config_t cfg={0};
@@ -359,14 +598,18 @@ int main(int argc,char **argv) {
         setsockopt(cfg.comm.sock_fd[0],SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof(tv))) { rc=2;goto out; }
     if (check_remote_cfg(&cfg)) { rc=2; goto out; }
     rc=create_ctx(&ctx,&cfg); if (rc) goto out; created=true;
-    fprintf(stderr,"GPUP role=%s mode=%s source=VRAM depth=%u window=%u src=%u dst=%u bytes=%u\n",
-            cfg.comm.server_ip?"sender":"receiver",argv[1],depth,cfg.size,src_offset,dst_offset,bytes);
+    fprintf(stderr,"GPUP role=%s op=%s mode=%s source=VRAM depth=%u window=%u src=%u dst=%u bytes=%u sig=%u sig_src=%u sig_val=%u polls=%u/%u\n",
+            cfg.comm.server_ip?"sender":"receiver",op_ws?"wait_signal":"put",argv[1],
+            depth,cfg.size,src_offset,dst_offset,bytes,signal_offset,signal_src_offset,
+            signal_value,ws_polls,ws_polls_neg);
     rc=experiment(&ctx,&cfg,!strcmp(argv[1],"create"));
 out:
     if (pending) hold("pending DMA");
     if (created && destroy_gpu_queues(ctx.urma_ctx)) hold("queue teardown failed; do not free VRAM");
     if (payload_seg && urma_unregister_seg(payload_seg)) hold("GPU source Segment unregistration failed");
     if (payload_token && urma_free_token_id(payload_token)) hold("GPU source token release failed");
+    if (mapped_host && backend_handle && backend->host_unmap(backend_handle,mapped_host)) hold("GPU host mapping unmap failed");
+    mapped_host=NULL;
     if (backend_handle && backend->close(backend_handle)) hold("GPU backend teardown failed");
     if (backend_lib) dlclose(backend_lib);
     if (created) destroy_ctx(&ctx,&cfg);

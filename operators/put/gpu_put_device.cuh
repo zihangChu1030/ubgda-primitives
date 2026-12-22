@@ -37,4 +37,45 @@ __device__ static inline int gpup_put_one(const gpup_device_ctx *ctx,
     return 0;
 }
 
+/* GPU-side wait_signal(acquire): bounded poll on a device-visible 32-bit
+ * counter until it reaches target; after observing target, issue a system
+ * fence and optionally validate that payload bytes match gpup_pattern. */
+__device__ static inline int gpup_wait_signal_poll(const volatile uint32_t *signal_ptr,
+                                                   uint32_t target,
+                                                   uint32_t poll_limit,
+                                                   const uint8_t *payload_ptr,
+                                                   uint32_t payload_offset,
+                                                   uint32_t payload_len,
+                                                   uint32_t payload_src_offset,
+                                                   uint32_t *out_status)
+{
+    if (!signal_ptr || !out_status || !poll_limit) {
+        if (out_status) *out_status = GPUP_WAIT_SIGNAL_ERROR;
+        return 1;
+    }
+    uint32_t status = GPUP_WAIT_SIGNAL_TIMEOUT;
+    for (uint32_t poll = 0; poll < poll_limit; poll++) {
+        uint32_t v = *signal_ptr;
+        if (v >= target) {
+            __threadfence_system();
+            status = GPUP_WAIT_SIGNAL_DONE;
+            break;
+        }
+    }
+    if (status == GPUP_WAIT_SIGNAL_DONE && payload_ptr && payload_len) {
+        bool ok = true;
+        for (uint32_t i = 0; i < payload_len; i++) {
+            if (payload_ptr[payload_offset + i] !=
+                gpup_pattern(payload_src_offset + i)) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) status = GPUP_WAIT_SIGNAL_PAYLOAD_MISMATCH;
+    }
+    __threadfence_system();
+    *out_status = status;
+    return status == GPUP_WAIT_SIGNAL_DONE ? 0 : 1;
+}
+
 #endif

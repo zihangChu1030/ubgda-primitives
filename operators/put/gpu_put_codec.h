@@ -12,6 +12,12 @@ struct gpup_request {
     uint32_t window_bytes;
 };
 
+#define GPUP_WAIT_SIGNAL_PENDING          0u
+#define GPUP_WAIT_SIGNAL_DONE             1u
+#define GPUP_WAIT_SIGNAL_TIMEOUT          2u
+#define GPUP_WAIT_SIGNAL_PAYLOAD_MISMATCH 3u
+#define GPUP_WAIT_SIGNAL_ERROR            4u
+
 GPUQ_HD static inline uint8_t gpup_pattern(uint32_t n)
 {
     return (uint8_t)(n * 17u + (n >> 8));

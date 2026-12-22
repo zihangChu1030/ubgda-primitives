@@ -22,6 +22,12 @@ struct backend {
     mcStream_t stream;
     unsigned depth;
     bool stream_ready, registered, inflight, failed;
+    struct host_map {
+        void *host;
+        void *aligned;
+        size_t size;
+        bool used;
+    } maps[4];
 };
 
 static uint64_t now_ms()
@@ -73,6 +79,21 @@ __global__ static void put_kernel(uint32_t *sq, gpuq_state *s,
     gpup_put_one(&ctx, &request);
 }
 
+__global__ static void wait_signal_kernel(gpuq_state *s,
+                                          const volatile uint32_t *signal_ptr,
+                                          uint32_t target, uint32_t poll_limit,
+                                          const uint8_t *payload_ptr,
+                                          uint32_t payload_offset,
+                                          uint32_t payload_len,
+                                          uint32_t payload_src_offset)
+{
+    if (blockIdx.x || threadIdx.x) return;
+    uint32_t status = GPUP_WAIT_SIGNAL_ERROR;
+    gpup_wait_signal_poll(signal_ptr, target, poll_limit, payload_ptr,
+                          payload_offset, payload_len, payload_src_offset, &status);
+    s->wait_status = status;
+}
+
 __global__ static void poll_kernel(const uint32_t *cq, gpuq_state *s,
                                    unsigned depth, unsigned jfs)
 {
@@ -92,6 +113,13 @@ static int close_backend(void *handle)
     if (!b) return 0;
     if (b->inflight || b->failed) return 1;
     int rc = 0;
+    for (unsigned i = 0; i < 4; i++) {
+        if (b->maps[i].used) {
+            rc |= check(mcHostUnregister(b->maps[i].aligned), "mcHostUnregister(map)");
+            b->maps[i].used = false;
+        }
+    }
+    if (rc) return 1;
     if (b->stream_ready) rc |= check(mcStreamDestroy(b->stream), "mcStreamDestroy");
     if (rc) return 1;
     if (b->registered) rc |= check(mcHostUnregister(b->host_mapping), "mcHostUnregister");
@@ -168,6 +196,136 @@ static int attach_db(void *handle, void *mapping_base, uint32_t mapping_bytes,
     return 0;
 }
 
+static int read_payload(void *handle, uint32_t offset, void *host, uint32_t bytes)
+{
+    backend *b = (backend *)handle;
+    if (!b || !host || !bytes || b->failed || b->inflight ||
+        offset > kPayloadBytes || bytes > kPayloadBytes - offset) return 1;
+    if (check(mcMemcpy(host, b->payload + offset, bytes, mcMemcpyDeviceToHost),
+              "read payload")) {
+        b->failed = true;
+        return 1;
+    }
+    return 0;
+}
+
+static int write_payload(void *handle, uint32_t offset, const void *host, uint32_t bytes)
+{
+    backend *b = (backend *)handle;
+    if (!b || !host || !bytes || b->failed || b->inflight ||
+        offset > kPayloadBytes || bytes > kPayloadBytes - offset) return 1;
+    if (check(mcMemcpy(b->payload + offset, host, bytes, mcMemcpyHostToDevice),
+              "write payload")) {
+        b->failed = true;
+        return 1;
+    }
+    return 0;
+}
+
+static int host_map(void *handle, void *host_ptr, uint32_t bytes,
+                    uint64_t *gpu_ptr, uint32_t *page_offset)
+{
+    backend *b = (backend *)handle;
+    if (!b || !host_ptr || !bytes || !gpu_ptr || b->failed) return 1;
+    long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0) return 1;
+    uintptr_t h = (uintptr_t)host_ptr;
+    if (h > UINTPTR_MAX - bytes) return 1;
+    uintptr_t end = h + bytes;
+    uintptr_t aligned = h & ~((uintptr_t)page - 1u);
+    uintptr_t end_aligned = (end + (uintptr_t)page - 1u) & ~((uintptr_t)page - 1u);
+    size_t size = (size_t)(end_aligned - aligned);
+    int slot = -1;
+    for (unsigned i = 0; i < 4; i++) {
+        if (b->maps[i].used && h >= (uintptr_t)b->maps[i].aligned &&
+            end <= (uintptr_t)b->maps[i].aligned + b->maps[i].size) {
+            slot = (int)i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        for (unsigned i = 0; i < 4; i++) {
+            if (!b->maps[i].used) { slot = (int)i; break; }
+        }
+        if (slot < 0) return 1;
+        fprintf(stderr, "GPUP_HOST_MAP host=%p aligned=0x%llx bytes=%zu flags=0x%x\n",
+                host_ptr, (unsigned long long)aligned, size, (unsigned)mcHostRegisterMapped);
+        if (check(mcHostRegister((void *)aligned, size, mcHostRegisterMapped),
+                  "mcHostRegister(mapped)")) return 1;
+        b->maps[slot].host = host_ptr;
+        b->maps[slot].aligned = (void *)aligned;
+        b->maps[slot].size = size;
+        b->maps[slot].used = true;
+    }
+    void *dev = nullptr;
+    if (check(mcHostGetDevicePointer(&dev, host_ptr, 0), "mcHostGetDevicePointer(mapped)"))
+        return 1;
+    if (!dev) return 1;
+    *gpu_ptr = (uint64_t)(uintptr_t)dev;
+    if (page_offset) *page_offset = (uint32_t)(h - aligned);
+    return 0;
+}
+
+static int host_unmap(void *handle, void *host_ptr)
+{
+    backend *b = (backend *)handle;
+    if (!b || !host_ptr) return 1;
+    for (unsigned i = 0; i < 4; i++) {
+        if (b->maps[i].used &&
+            (uintptr_t)host_ptr >= (uintptr_t)b->maps[i].aligned &&
+            (uintptr_t)host_ptr < (uintptr_t)b->maps[i].aligned + b->maps[i].size) {
+            if (check(mcHostUnregister(b->maps[i].aligned), "mcHostUnregister(mapped)"))
+                return 1;
+            b->maps[i].used = false;
+            return 0;
+        }
+    }
+    return 0;
+}
+
+static int wait_signal_start(void *handle, uint64_t gpu_signal_addr, uint32_t target,
+                             uint32_t poll_limit, uint64_t gpu_payload_addr,
+                             uint32_t payload_offset, uint32_t payload_len,
+                             uint32_t payload_src_offset)
+{
+    backend *b = (backend *)handle;
+    if (!b || b->failed || b->inflight || !gpu_signal_addr || !poll_limit) return 1;
+    if (gpu_payload_addr &&
+        (payload_offset > kPayloadBytes || payload_len > kPayloadBytes - payload_offset))
+        return 1;
+    b->inflight = true;
+    fprintf(stderr, "GPUP_WAIT_SIGNAL_START signal=0x%llx target=%u polls=%u payload=0x%llx off=%u len=%u src_base=%u\n",
+            (unsigned long long)gpu_signal_addr, target, poll_limit,
+            (unsigned long long)gpu_payload_addr, payload_offset, payload_len,
+            payload_src_offset);
+    wait_signal_kernel<<<1, 1, 0, b->stream>>>(
+        b->state, (const volatile uint32_t *)(uintptr_t)gpu_signal_addr, target,
+        poll_limit, (const uint8_t *)(uintptr_t)gpu_payload_addr,
+        payload_offset, payload_len, payload_src_offset);
+    if (check(mcGetLastError(), "launch wait_signal")) {
+        b->failed = true;
+        b->inflight = false;
+        return 1;
+    }
+    return 0;
+}
+
+static int wait_signal_end(void *handle, uint32_t *status)
+{
+    backend *b = (backend *)handle;
+    if (!b || !status || b->failed) return 1;
+    if (wait_kernel(b)) return 1;
+    gpuq_state st;
+    if (check(mcMemcpy(&st, b->state, sizeof(st), mcMemcpyDeviceToHost),
+              "read wait_signal state")) {
+        b->failed = true;
+        return 1;
+    }
+    *status = st.wait_status;
+    fprintf(stderr, "GPUP_WAIT_SIGNAL status=%u\n", *status);
+    return 0;
+}
+
 static int init_payload(void *handle, uint32_t window_bytes)
 {
     backend *b = (backend *)handle;
@@ -235,10 +393,12 @@ static int poll(void *handle, unsigned jfs, gpuq_state *state)
     return 0;
 }
 
-extern "C" const gpup_backend_api *gpup_get_backend_v1()
+extern "C" const gpup_backend_api *gpup_get_backend_v2()
 {
     static const gpup_backend_api api = {
-        GPUP_BACKEND_ABI, open_backend, attach_db, init_payload, put, poll, close_backend
+        GPUP_BACKEND_ABI, open_backend, attach_db, init_payload, put,
+        read_payload, write_payload, host_map, host_unmap,
+        wait_signal_start, wait_signal_end, poll, close_backend
     };
     return &api;
 }
