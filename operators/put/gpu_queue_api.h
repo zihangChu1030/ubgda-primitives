@@ -17,6 +17,7 @@ struct gpuq_response {
     uint32_t abi, depth, jfs_id, jfc_id;
     uint64_t jfs, jfc, cpu_db, cq_record, db_map_base;
     uint32_t db_map_bytes;
-    uint32_t golden[16];
+    uint32_t golden_wqe_bb;
+    uint32_t golden[32];
 };
 #endif

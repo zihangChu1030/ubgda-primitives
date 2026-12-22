@@ -2,7 +2,7 @@
   "umdk-gpu-queues.patch": {
     "repository": "UMDK_Metax",
     "base_commit": "feb417a974c16f3fc7eefbc70a3716de5d19aff8",
-    "sha256": "158647d7b9ecb8bf3a2e199f83cffb164d3becbf4d2f3335eec0fa7c92dc3aa4"
+    "sha256": "fa79d9096bdb61b3ea3d4b21cc428e27d1141ed141dfb12ab89833949e837aa2"
   },
   "driver-gpu-queues.patch": {
     "repository": "urma_driver_Metax",

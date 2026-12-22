@@ -2,7 +2,7 @@
 
 **目标语义：** GPU 对远端已注册 counter 执行原子加，接收端看到每个更新恰好生效一次。它对应 UCCL-EP `atomic_nonfetch_add` 的网络分支和 GIN `red_add_rel` 的意图；普通 32-bit `put_value` 不等价。
 
-**当前状态：** 只有验收设计；没有 atomic device WQE encoder、atomic 参考 ABI 扩展、独立 runner 或硬件结果。
+**当前状态：** 已补齐单次 GPU FAA 原语：`queue_codec.h::gpuq_encode_faa`（2 WQEBB/128-byte，operand 4 或 8 byte）、`gpu_put_device.cuh::gpup_signal_add_one`、provider `GPUQ_GOLDEN` 的 FADD golden（`golden_wqe_bb=2`，扩展 golden 到 32 dword）、`GPUQ_ACK` 多 WQEBB 计数校验、probe 的 `GPUP_OP=signal_add`（远端 counter 初始化/最终值、本地旧值结果区与 guard 检查、golden 对照）以及 CPU codec 自测。**尚未在目标 MACA/UDMA 上编译和实机验证；多 producer 并发、payload-before-signal 语序和实际 `atomic_add_en` cap 仍待实机确认。**
 
 ## 逐步做什么
 
@@ -36,3 +36,7 @@
 - GIN 语义参考：`third_party/upstream_uccl/experimental/uccl_gin/uccl_gin/uccl_gin.cuh::red_add_rel` 和 `uccl_gin_rail.cuh::rail_red_add`。它走 CPU proxy 的 ordered atomic 路径，不是 UDMA GPU WQE 编码。
 - URMA 参考：`third_party/umdk/src/urma/hw/udma/udma_u_jfs.c::udma_check_sge_num_and_opcode`、`udma_fill_faa_sqe`、`udma_fill_write_with_atomic_add`。
 - 未决：目标设备启用何种 atomic opcode、宽度、remote segment 权限、GPU 可见顺序、CQE 对多 WQEBB 的索引约定。先用 CPU 对照与 capability 把这些问题收窄，再写直接 WQE。
+
+## 已实现运行入口
+
+两端设置 `GPUQ_EXPERIMENTAL=1`，发送端另设 `GPUP_ENABLE_MMIO=1`、`GPUP_OP=signal_add`、`GPUP_BYTES=4|8`（默认 8）、`GPUP_VALUE=<十六进制/十进制增量，默认 1>`、`GPUP_SRC_OFFSET=<本地旧值结果区偏移>`、`GPUP_DST_OFFSET=<远端 counter 偏移>`。发送端先验证 VRAM payload 初始 pattern 与本地结果区不变，再生成 FADD golden/提交 2-BB WQE、轮询 CQE；完成后本地结果区必须写入旧值 0。接收端初始把目标 counter 置 0，完成后验证 counter 精确等于增量、其余窗口保持 `0xa5`、guard 保持 `0xcc`。目前 single JFS / single outstanding；多 producer 并发与语序测试需在多队列分支继续补齐。2-BB CQE 的 `entry_idx` 先按 WQE 起始 BB index 校验（与 CPU codec 模型一致），实机若 provider 返回其它约定需据 golden/抓包修正并记录。
