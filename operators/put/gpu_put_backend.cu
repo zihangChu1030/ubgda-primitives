@@ -73,6 +73,28 @@ __global__ static void put_kernel(uint32_t *sq, gpuq_state *s,
     gpup_put_one(&ctx, &request);
 }
 
+__global__ static void quiet_kernel(uint32_t *sq, gpuq_state *s,
+                                    volatile uint32_t *db, const uint32_t *cq,
+                                    uint32_t depth, uint32_t jfs,
+                                    gpup_request request, uint32_t batch,
+                                    uint32_t poll_limit, uint8_t *window)
+{
+    if (blockIdx.x || threadIdx.x) return;
+    gpup_device_ctx ctx = {sq, s, db, depth};
+    for (uint32_t i = 0; i < batch; i++) {
+        gpup_request r = request;
+        r.src_offset = request.src_offset + i * request.bytes;
+        r.dst_offset = request.dst_offset + i * request.bytes;
+        if (gpup_put_one(&ctx, &r)) return;
+    }
+    if (gpup_quiet_loop(cq, s, depth, jfs, poll_limit)) return;
+    uint32_t off = request.src_offset;
+    uint32_t total = batch * request.bytes;
+    volatile uint8_t *src = window + off;
+    for (uint32_t i = 0; i < total; i++) src[i] = 0xc3u;
+    __threadfence_system();
+}
+
 __global__ static void poll_kernel(const uint32_t *cq, gpuq_state *s,
                                    unsigned depth, unsigned jfs)
 {
@@ -214,6 +236,58 @@ static int put(void *handle, const gpup_request *request,
     return 0;
 }
 
+static int put_quiet(void *handle, unsigned jfs_id, const gpup_request *request,
+                     uint32_t batch, uint32_t poll_limit, gpuq_state *state)
+{
+    backend *b = (backend *)handle;
+    uint32_t total = 0;
+    if (!b || !request || !state || b->failed || b->inflight || !b->gpu_db ||
+        request->window_bytes > kPayloadBytes - 32u ||
+        gpup_quiet_span_ok(request, batch, request->window_bytes, &total)) return 1;
+    fprintf(stderr, "GPUP_QUIET_SUBMIT jfs=%u batch=%u bytes=%u total=%u poll_limit=%u\n",
+            jfs_id, batch, request->bytes, total, poll_limit);
+    quiet_kernel<<<1, 1, 0, b->stream>>>(b->sq, b->state, b->gpu_db, b->cq,
+                                         b->depth, jfs_id, *request, batch, poll_limit,
+                                         b->payload + 16u);
+    if (check(mcGetLastError(), "launch quiet") || wait_kernel(b)) {
+        b->failed = true;
+        return 1;
+    }
+    if (check(mcMemcpy(state, b->state, sizeof(*state), mcMemcpyDeviceToHost),
+              "read quiet state")) {
+        b->failed = true;
+        return 1;
+    }
+    fprintf(stderr, "GPUP_QUIET status=%u pi=%u sq_ci=%u cq_ci=%u error=%u\n",
+            state->op_status, state->pi, state->sq_ci, state->cq_ci, state->error);
+    return 0;
+}
+
+static int read_wqe(void *handle, uint32_t pi, uint32_t wqe[16])
+{
+    backend *b = (backend *)handle;
+    if (!b || !wqe || b->failed || b->inflight) return 1;
+    if (check(mcMemcpy(wqe, b->sq + (pi & (b->depth - 1u)) * 16u,
+                       64, mcMemcpyDeviceToHost), "read WQE")) {
+        b->failed = true;
+        return 1;
+    }
+    return 0;
+}
+
+static int read_payload(void *handle, uint32_t offset, void *host, uint32_t bytes)
+{
+    backend *b = (backend *)handle;
+    if (!b || !host || !bytes || b->failed || b->inflight ||
+        offset > kPayloadBytes || bytes > kPayloadBytes - offset) return 1;
+    if (check(mcMemcpy(host, b->payload + offset, bytes, mcMemcpyDeviceToHost),
+              "read payload")) {
+        b->failed = true;
+        return 1;
+    }
+    return 0;
+}
+
 static int poll(void *handle, unsigned jfs, gpuq_state *state)
 {
     backend *b = (backend *)handle;
@@ -235,10 +309,11 @@ static int poll(void *handle, unsigned jfs, gpuq_state *state)
     return 0;
 }
 
-extern "C" const gpup_backend_api *gpup_get_backend_v1()
+extern "C" const gpup_backend_api *gpup_get_backend_v2()
 {
     static const gpup_backend_api api = {
-        GPUP_BACKEND_ABI, open_backend, attach_db, init_payload, put, poll, close_backend
+        GPUP_BACKEND_ABI, open_backend, attach_db, init_payload, put, put_quiet,
+        read_wqe, read_payload, poll, close_backend
     };
     return &api;
 }

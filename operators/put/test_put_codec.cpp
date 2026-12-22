@@ -36,5 +36,26 @@ int main()
     assert(gpup_prepare_wire(&req, &wire) != 0);
     req.dst_offset = 0; req.base.src = UINT64_MAX - 10; req.src_offset = 11;
     assert(gpup_prepare_wire(&req, &wire) != 0);
-    std::puts("PASS_PUT_CODEC: 64 dynamic requests plus range/overflow rejection");
+
+    gpup_request q{};
+    q.base.src = 0x100000000ULL;
+    q.base.dst = 0x200000000ULL;
+    q.window_bytes = 1024;
+    q.bytes = 64;
+    q.src_offset = 0;
+    q.dst_offset = 0;
+    uint32_t total = 0;
+    assert(gpup_quiet_span_ok(&q, 4, 1024, &total) == 0 && total == 256);
+    assert(gpup_quiet_span_ok(&q, 16, 1024, &total) == 0 && total == 1024);
+    assert(gpup_quiet_span_ok(&q, 17, 1024, &total) != 0);
+    assert(gpup_quiet_span_ok(&q, 0, 1024, &total) != 0);
+    q.bytes = 1;
+    assert(gpup_quiet_span_ok(&q, 65, 1024, &total) != 0);
+    q.bytes = 8;
+    q.src_offset = 1000;
+    assert(gpup_quiet_span_ok(&q, 4, 1024, &total) != 0);
+    q.src_offset = 0;
+    q.base.dst = UINT64_MAX - 10;
+    assert(gpup_quiet_span_ok(&q, 4, 1024, &total) != 0);
+    std::puts("PASS_QUIET_CODEC: 64 dynamic PUT requests, quiet batch span and overflow rejection");
 }

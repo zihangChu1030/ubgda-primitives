@@ -37,8 +37,8 @@ probe_log="gpup_${role}_${mode}_$(date +%Y%m%d-%H%M%S).log"
   git rev-parse HEAD
   if [[ -f "$MACA_PATH/Version.txt" ]]; then cat "$MACA_PATH/Version.txt"; fi
   modinfo -F version metax 2>/dev/null || true
-  printf 'depth=%s window=1024 src_offset=%s dst_offset=%s bytes=%s\n' \
-    "${GPUQ_DEPTH:-1024}" "${GPUP_SRC_OFFSET:-0}" "${GPUP_DST_OFFSET:-0}" "${GPUP_BYTES:-64}"
+  printf 'op=%s depth=%s window=1024 src_offset=%s dst_offset=%s bytes=%s batch=%s\n' \
+    "${GPUP_OP:-put}" "${GPUQ_DEPTH:-1024}" "${GPUP_SRC_OFFSET:-0}" "${GPUP_DST_OFFSET:-0}" "${GPUP_BYTES:-64}" "${GPUP_BATCH:-4}"
   ldd ./gpu_put_probe
   args=("$mode" write_bw -b -d "$dev" --eid_idx "$eid" -p 0 -s 1024)
   if [[ "$role" == sender ]]; then args+=(--server "$5"); fi
