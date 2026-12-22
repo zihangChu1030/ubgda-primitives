@@ -27,12 +27,15 @@
 #define TIMEOUT_MS 5000u
 static const struct gpup_backend_api *backend;
 static void *backend_lib, *backend_handle;
-static struct gpuq_response objects;
+static struct gpuq_response objects[GPUP_MAX_QUEUES];
 static urma_token_id_t *payload_token;
 static urma_target_seg_t *payload_seg;
 static uint64_t payload_va;
 static bool pending;
 static unsigned depth=1024, src_offset, dst_offset, bytes=64;
+static bool op_quiet, op_flush;
+static unsigned batch=4, quiet_polls=200000, flush_polls=200000, check_bytes=64;
+static unsigned queues=1;
 static uint64_t now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -105,9 +108,13 @@ static int ctl(urma_context_t *ctx,struct gpuq_request *r,struct gpuq_response *
     fprintf(stderr,"GPUQ_CTL action=%u rc=%d abi=%08x\n",r->action,rc,o->abi);
     return rc || o->abi!=GPUQ_ABI;
 }
-static struct gpuq_request request(unsigned action) {
-    struct gpuq_request r={.abi=GPUQ_ABI,.action=action,.jfs=objects.jfs,.jfc=objects.jfc};
+static struct gpuq_request request_q(unsigned q,unsigned action) {
+    struct gpuq_request r={.abi=GPUQ_ABI,.action=action,
+                           .jfs=objects[q].jfs,.jfc=objects[q].jfc};
     return r;
+}
+static struct gpuq_request request(unsigned action) {
+    return request_q(0,action);
 }
 static int show_library(struct dl_phdr_info *info, size_t size, void *data) {
     (void)size; (void)data;
@@ -117,7 +124,7 @@ static int show_library(struct dl_phdr_info *info, size_t size, void *data) {
     return 0;
 }
 static int create_gpu_queues(perftest_context_t *ctx,const perftest_config_t *cfg) {
-    struct gpuq_request q=request(GPUQ_QUERY);
+    struct gpuq_request q=request_q(0,GPUQ_QUERY);
     struct gpuq_response response;
     if (ctl(ctx->urma_ctx,&q,&response)) {
         fprintf(stderr,"BLOCKED_ABI: matching patched provider + enabled driver required; no GPU pointer submitted\n");
@@ -128,26 +135,32 @@ static int create_gpu_queues(perftest_context_t *ctx,const perftest_config_t *cf
     backend_lib=dlopen(path,RTLD_NOW|RTLD_LOCAL);
     if (!backend_lib) { fprintf(stderr,"dlopen: %s\n",dlerror()); return 2; }
     dl_iterate_phdr(show_library,NULL);
-    gpup_get_api_fn get=(gpup_get_api_fn)dlsym(backend_lib,"gpup_get_backend_v1");
+    gpup_get_api_fn get=(gpup_get_api_fn)dlsym(backend_lib,"gpup_get_backend_v3");
     if (!get || !(backend=get()) || backend->abi!=GPUP_BACKEND_ABI) return 2;
-    uint64_t sq=0,cq=0;
-    if (backend->open(cfg->gpu_dev_id,depth,&backend_handle,&sq,&cq,&payload_va)) return 2;
-    q=request(GPUQ_CREATE); q.sq_va=sq; q.cq_va=cq; q.depth=depth;
-    if (ctl(ctx->urma_ctx,&q,&objects)) {
-        /* Partial create / failed kernel teardown cannot be assumed safe. */
-        hold("GPU queue create failed: retain VRAM until kernel mapping state is checked");
+    uint64_t sq[GPUP_MAX_QUEUES]={0},cq[GPUP_MAX_QUEUES]={0};
+    if (backend->open_multi(cfg->gpu_dev_id,depth,queues,&backend_handle,
+                            sq,cq,&payload_va)) return 2;
+    for (unsigned i=0;i<queues;i++) {
+        q=request_q(i,GPUQ_CREATE); q.sq_va=sq[i]; q.cq_va=cq[i]; q.depth=depth;
+        if (ctl(ctx->urma_ctx,&q,&objects[i])) {
+            /* Partial create / failed kernel teardown cannot be assumed safe. */
+            hold("GPU queue create failed: retain VRAM until kernel mapping state is checked");
+        }
+        if (!objects[i].jfs || !objects[i].jfc || objects[i].depth!=depth ||
+            !objects[i].cpu_db || !objects[i].db_map_base ||
+            objects[i].db_map_bytes < 4u ||
+            objects[i].cpu_db < objects[i].db_map_base ||
+            objects[i].cpu_db - objects[i].db_map_base > objects[i].db_map_bytes - 4u)
+            hold("invalid queue or doorbell mapping result");
+        fprintf(stderr,"GPUP_CREATED q=%u jfs=%u jfc=%u SQ=VRAM CQ=VRAM depth=%u cpu_db=0x%"PRIx64"\n",
+            i,objects[i].jfs_id,objects[i].jfc_id,depth,objects[i].cpu_db);
     }
-    if (!objects.jfs || !objects.jfc || objects.depth!=depth ||
-        !objects.cpu_db || !objects.db_map_base || objects.db_map_bytes < 4u ||
-        objects.cpu_db < objects.db_map_base ||
-        objects.cpu_db - objects.db_map_base > objects.db_map_bytes - 4u)
-        hold("invalid queue or doorbell mapping result");
-    fprintf(stderr,"GPUP_CREATED jfs=%u jfc=%u SQ=VRAM CQ=VRAM depth=%u cpu_db=0x%"PRIx64"\n",
-        objects.jfs_id,objects.jfc_id,depth,objects.cpu_db);
-    q=request(GPUQ_RECONCILE); q.pi=0;
-    if (ctl(ctx->urma_ctx,&q,&response)) {
-        fprintf(stderr,"BLOCKED_PROVIDER: GPUQ_RECONCILE not supported\n");
-        return 2;
+    for (unsigned i=0;i<queues;i++) {
+        q=request_q(i,GPUQ_RECONCILE); q.pi=0;
+        if (ctl(ctx->urma_ctx,&q,&response)) {
+            fprintf(stderr,"BLOCKED_PROVIDER: GPUQ_RECONCILE not supported\n");
+            return 2;
+        }
     }
     payload_token=urma_alloc_token_id(ctx->urma_ctx);
     if (!payload_token) return 2;
@@ -163,22 +176,26 @@ static int create_gpu_queues(perftest_context_t *ctx,const perftest_config_t *cf
     seg_cfg.is_gpu_seg=1;
     payload_seg=urma_register_seg(ctx->urma_ctx,&seg_cfg);
     if (!payload_seg) { fprintf(stderr,"BLOCKED_GDR: VRAM source registration failed\n"); return 2; }
-    uint64_t gpu_db=0;
-    uint32_t db_offset=(uint32_t)(objects.cpu_db-objects.db_map_base);
-    if (backend->attach_db(backend_handle,(void *)(uintptr_t)objects.db_map_base,
-                           objects.db_map_bytes,db_offset,&gpu_db)) {
-        fprintf(stderr,"BLOCKED_GPU_DB_IMPORT: UDMA MMIO mapping unavailable\n");
-        return 2;
+    for (unsigned i=0;i<queues;i++) {
+        uint64_t gpu_db=0;
+        uint32_t db_offset=(uint32_t)(objects[i].cpu_db-objects[i].db_map_base);
+        if (backend->attach_db_q(backend_handle,i,(void *)(uintptr_t)objects[i].db_map_base,
+                                 objects[i].db_map_bytes,db_offset,&gpu_db)) {
+            fprintf(stderr,"BLOCKED_GPU_DB_IMPORT: UDMA MMIO mapping unavailable\n");
+            return 2;
+        }
+        fprintf(stderr,"GPUP_READY q=%u source=VRAM gpu_db=0x%"PRIx64"\n",i,gpu_db);
     }
-    fprintf(stderr,"GPUP_READY source=VRAM gpu_db=0x%"PRIx64"\n",gpu_db);
     return 0;
 }
 static int destroy_gpu_queues(urma_context_t *ctx) {
-    if (!objects.jfs && !objects.jfc) return 0;
-    struct gpuq_request r=request(GPUQ_DESTROY);
-    struct gpuq_response o;
-    if (ctl(ctx,&r,&o)) return 1;
-    memset(&objects,0,sizeof(objects));
+    for (unsigned i=0;i<queues;i++) {
+        if (!objects[i].jfs && !objects[i].jfc) continue;
+        struct gpuq_request r=request_q(i,GPUQ_DESTROY);
+        struct gpuq_response o;
+        if (ctl(ctx,&r,&o)) return 1;
+        memset(&objects[i],0,sizeof(objects[i]));
+    }
     return 0;
 }
 static void make_wr(perftest_context_t *ctx,unsigned size,
@@ -228,7 +245,7 @@ static int payload_check(perftest_context_t *ctx,unsigned window,bool changed,bo
         unsigned char want=0xcc;
         if (n>=GUARD && n<GUARD+window) {
             unsigned offset=(unsigned)n-GUARD;
-            want=changed && offset>=dst_offset && offset-dst_offset<bytes ?
+            want=changed && offset>=dst_offset && offset-dst_offset<check_bytes ?
                 gpup_pattern(src_offset+offset-dst_offset) : 0xa5;
         }
         if (p[n]!=want) {
@@ -238,63 +255,115 @@ static int payload_check(perftest_context_t *ctx,unsigned window,bool changed,bo
     }
     return 0;
 }
+static int vram_quiet_check(perftest_context_t *ctx,unsigned window,bool changed,bool report) {
+    (void)ctx;
+    size_t total=2u*GUARD+window;
+    unsigned char *buf=malloc(total);
+    if (!buf) return 1;
+    int rc=0;
+    if (backend->read_payload(backend_handle,0,buf,(uint32_t)total)) {
+        fprintf(stderr,"GPUP_VRAM_READ_FAILED\n"); free(buf); return 1;
+    }
+    for (size_t n=0;n<total;n++) {
+        unsigned char want=0xcc;
+        if (n>=GUARD && n<GUARD+window) {
+            unsigned off=(unsigned)n-GUARD;
+            want=(changed && off>=src_offset && off-src_offset<check_bytes) ?
+                 0xc3 : gpup_pattern(off);
+        }
+        if (buf[n]!=want) {
+            if (report) fprintf(stderr,"GPUP_VRAM_QUIET_MISMATCH offset=%zu got=%02x want=%02x\n",
+                                n,(unsigned)buf[n],want);
+            rc=1; break;
+        }
+    }
+    free(buf); return rc;
+}
+static int experiment_flush(perftest_context_t *ctx,perftest_config_t *cfg,bool create_only);
 static int experiment(perftest_context_t *ctx,perftest_config_t *cfg,bool create_only) {
+    if (op_flush) return experiment_flush(ctx,cfg,create_only);
     bool sender=cfg->comm.server_ip!=NULL;
+    unsigned mode=op_quiet?2u:1u;
     int fd=cfg->comm.sock_fd[0],rc=0;
     struct gpuq_state state={0};
     uint32_t wqe[16]={0},expected[16]={0},base[16]={0};
     if ((uint64_t)cfg->size+2u*GUARD>ctx->buf_size ||
         src_offset>cfg->size || dst_offset>cfg->size ||
-        bytes>cfg->size-src_offset || bytes>cfg->size-dst_offset) {
-        fprintf(stderr,"GPUP_INVALID_WINDOW: size=%u src=%u dst=%u bytes=%u local_buf=%"PRIu64"\n",
-                cfg->size,src_offset,dst_offset,bytes,ctx->buf_size); rc=2;
+        check_bytes>cfg->size-src_offset || check_bytes>cfg->size-dst_offset) {
+        fprintf(stderr,"GPUP_INVALID_WINDOW: op=%s size=%u src=%u dst=%u bytes=%u check=%u local_buf=%"PRIu64"\n",
+                op_quiet?"quiet":"put",cfg->size,src_offset,dst_offset,bytes,check_bytes,ctx->buf_size); rc=2;
     }
-    if (agree(fd,1,1,rc)) return 2;
-    uint32_t local[5]={htonl(src_offset),htonl(dst_offset),htonl(bytes),
-                       htonl(cfg->size),htonl(create_only)},remote[5];
+    if (agree(fd,1,mode,rc)) return 2;
+    uint32_t local[7]={htonl(src_offset),htonl(dst_offset),htonl(check_bytes),
+                       htonl(cfg->size),htonl(create_only),htonl(bytes),
+                       htonl(queues)},remote[7];
     if (send_all(fd,local,sizeof(local)) || recv_all(fd,remote,sizeof(remote)) || memcmp(local,remote,sizeof(local))) return 2;
     if (sender) rc=create_gpu_queues(ctx,cfg);
-    if (agree(fd,2,1,rc)) return 2;
+    if (agree(fd,2,mode,rc)) return 2;
     if (create_only) { puts("PASS_GPUP_CREATE: VRAM queues/source and GPU DB mapping ready; no MMIO store"); return 0; }
     if (sender) {
         rc=backend->init_payload(backend_handle,cfg->size);
         if (rc) hold("GPU payload initializer may still access VRAM");
     }
     else receiver_init(ctx,cfg->size);
-    if (agree(fd,10,1,rc)) return 2;
+    if (agree(fd,10,mode,rc)) return 2;
     if (sender) {
         rc=golden(ctx,64,0,0,0,base);
-        if (!rc) rc=golden(ctx,bytes,src_offset,dst_offset,0,expected);
+        if (!rc && !op_quiet) rc=golden(ctx,bytes,src_offset,dst_offset,0,expected);
         if (!rc) {
-            rc=backend->poll(backend_handle,objects.jfs_id,&state);
+            rc=backend->poll(backend_handle,objects[0].jfs_id,&state);
             if (rc) hold("GPU CQ preflight may still access VRAM");
         }
         if (!rc && (state.pi || state.sq_ci || state.cq_ci)) rc=1;
+        if (!rc && op_quiet) rc=vram_quiet_check(ctx,cfg->size,false,true);
     }
     else rc=payload_check(ctx,cfg->size,false,true);
-    if (agree(fd,11,1,rc)) return 2;
+    if (agree(fd,11,mode,rc)) return 2;
     usleep(50000);
-    rc=sender?0:payload_check(ctx,cfg->size,false,true);
-    if (agree(fd,12,1,rc)) return 2;
+    if (sender && op_quiet) rc=vram_quiet_check(ctx,cfg->size,false,true);
+    else rc=sender?0:payload_check(ctx,cfg->size,false,true);
+    if (agree(fd,12,mode,rc)) return 2;
     pending=true;
     if (sender) {
         struct gpup_request put={0};
         params_from_golden(&put.base,base,64);
         put.src_offset=src_offset; put.dst_offset=dst_offset;
         put.bytes=bytes; put.window_bytes=cfg->size;
-        rc=backend->put(backend_handle,&put,&state,wqe);
-        if (!rc && (state.pi!=1 || state.sq_ci || state.cq_ci || memcmp(wqe,expected,64))) {
-            fprintf(stderr,"GPUP_WQE_MISMATCH pi=%u ci=%u\n",state.pi,state.sq_ci);
-            for (unsigned i=0;i<16;i++) fprintf(stderr,"dw%02u gpu=%08x cpu=%08x\n",i,wqe[i],expected[i]);
-            rc=1;
+        if (op_quiet) {
+            rc=backend->put_quiet(backend_handle,objects[0].jfs_id,&put,batch,quiet_polls,&state);
+            if (!rc && (state.error || state.op_status!=GPUP_QUIET_DONE ||
+                        state.pi!=batch || state.sq_ci!=state.pi || state.cq_ci!=batch)) {
+                fprintf(stderr,"GPUP_QUIET_UNEXPECTED status=%u pi=%u sq_ci=%u cq_ci=%u err=%u\n",
+                        state.op_status,state.pi,state.sq_ci,state.cq_ci,state.error);
+                rc=1;
+            }
+            for (unsigned i=0;i<batch && !rc;i++) {
+                uint32_t ex[16]={0}, got[16]={0};
+                uint32_t off=(uint32_t)i*bytes;
+                if (golden(ctx,bytes,src_offset+off,dst_offset+off,i,ex) ||
+                    backend->read_wqe(backend_handle,0,i,got) ||
+                    memcmp(ex,got,64)) {
+                    fprintf(stderr,"GPUP_QUIET_WQE_MISMATCH index=%u pi=%u\n",i,i);
+                    rc=1;
+                }
+            }
+        } else {
+            rc=backend->put(backend_handle,&put,&state,wqe);
+            if (!rc && (state.pi!=1 || state.sq_ci || state.cq_ci || memcmp(wqe,expected,64))) {
+                fprintf(stderr,"GPUP_WQE_MISMATCH pi=%u ci=%u\n",state.pi,state.sq_ci);
+                for (unsigned i=0;i<16;i++) fprintf(stderr,"dw%02u gpu=%08x cpu=%08x\n",i,wqe[i],expected[i]);
+                rc=1;
+            }
         }
-        uint64_t end=now_ms()+TIMEOUT_MS;
-        while (!rc && state.sq_ci!=state.pi && now_ms()<end) {
-            rc=backend->poll(backend_handle,objects.jfs_id,&state); usleep(1000);
-        }
-        if (!rc && state.sq_ci!=state.pi) {
-            fprintf(stderr,"GPUP_CQE_TIMEOUT pi=%u sq_ci=%u cq_ci=%u\n",state.pi,state.sq_ci,state.cq_ci);
-            rc=1;
+        if (!op_quiet) {
+            uint64_t end=now_ms()+TIMEOUT_MS;
+            while (!rc && state.sq_ci!=state.pi && now_ms()<end) {
+                rc=backend->poll(backend_handle,objects[0].jfs_id,&state); usleep(1000);
+            }
+            if (!rc && state.sq_ci!=state.pi) {
+                fprintf(stderr,"GPUP_CQE_TIMEOUT pi=%u sq_ci=%u cq_ci=%u\n",state.pi,state.sq_ci,state.cq_ci);
+                rc=1;
+            }
         }
         if (!rc) {
             struct gpuq_request r=request(GPUQ_RECONCILE); struct gpuq_response o;
@@ -305,8 +374,9 @@ static int experiment(perftest_context_t *ctx,perftest_config_t *cfg,bool create
                 rc=ctl(ctx->urma_ctx,&r,&o);
             }
         }
+        if (!rc && op_quiet) rc=vram_quiet_check(ctx,cfg->size,true,true);
     }
-    if (agree(fd,13,1,rc)) hold("GPU put or CQ failed; no CPU rescue or unsafe release");
+    if (agree(fd,13,mode,rc)) hold("GPU quiet/put or CQ failed; no CPU rescue or unsafe release");
     pending=false;
     rc=0;
     if (!sender) {
@@ -314,9 +384,109 @@ static int experiment(perftest_context_t *ctx,perftest_config_t *cfg,bool create
         do { rc=payload_check(ctx,cfg->size,true,false); if (!rc) break; usleep(1000); } while(now_ms()<end);
         if (rc) payload_check(ctx,cfg->size,true,true);
     }
-    if (agree(fd,14,1,rc)) return 1;
-    printf("PASS_GPU_PUT: bytes=%u src_offset=%u dst_offset=%u GPU_WQE=1 GPU_DB=1 GPU_CQ=1 source=VRAM\n",
-           bytes,src_offset,dst_offset);
+    if (agree(fd,14,mode,rc)) return 1;
+    if (op_quiet)
+        printf("PASS_GPU_QUIET: batch=%u bytes=%u total=%u src_offset=%u dst_offset=%u GPU_CQ=%u source_reused=1\n",
+               batch,bytes,check_bytes,src_offset,dst_offset,batch);
+    else
+        printf("PASS_GPU_PUT: bytes=%u src_offset=%u dst_offset=%u GPU_WQE=1 GPU_DB=1 GPU_CQ=1 source=VRAM\n",
+               bytes,src_offset,dst_offset);
+    return 0;
+}
+static int experiment_flush(perftest_context_t *ctx,perftest_config_t *cfg,bool create_only) {
+    bool sender=cfg->comm.server_ip!=NULL;
+    unsigned mode=3u;
+    int fd=cfg->comm.sock_fd[0],rc=0;
+    uint32_t base[16]={0};
+    if ((uint64_t)cfg->size+2u*GUARD>ctx->buf_size ||
+        src_offset>cfg->size || dst_offset>cfg->size ||
+        check_bytes>cfg->size-src_offset || check_bytes>cfg->size-dst_offset) {
+        fprintf(stderr,"GPUP_INVALID_WINDOW: op=flush queues=%u size=%u src=%u dst=%u bytes=%u check=%u local_buf=%"PRIu64"\n",
+                queues,cfg->size,src_offset,dst_offset,bytes,check_bytes,ctx->buf_size); rc=2;
+    }
+    if (agree(fd,1,mode,rc)) return 2;
+    uint32_t local[7]={htonl(src_offset),htonl(dst_offset),htonl(check_bytes),
+                       htonl(cfg->size),htonl(create_only),htonl(bytes),
+                       htonl(queues)},remote[7];
+    if (send_all(fd,local,sizeof(local)) || recv_all(fd,remote,sizeof(remote)) ||
+        memcmp(local,remote,sizeof(local))) return 2;
+    if (sender) rc=create_gpu_queues(ctx,cfg);
+    if (agree(fd,2,mode,rc)) return 2;
+    if (create_only) { puts("PASS_GPUP_CREATE: VRAM queues/source and GPU DB mapping ready; no MMIO store"); return 0; }
+    if (sender) {
+        rc=backend->init_payload(backend_handle,cfg->size);
+        if (rc) hold("GPU payload initializer may still access VRAM");
+    }
+    else receiver_init(ctx,cfg->size);
+    if (agree(fd,10,mode,rc)) return 2;
+    if (sender) {
+        struct gpuq_state st={0};
+        rc=golden(ctx,64,0,0,0,base);
+        if (!rc) {
+            rc=backend->poll(backend_handle,objects[0].jfs_id,&st);
+            if (rc) hold("GPU CQ preflight may still access VRAM");
+        }
+        if (!rc && (st.pi || st.sq_ci || st.cq_ci)) rc=1;
+        if (!rc) rc=vram_quiet_check(ctx,cfg->size,false,true);
+    }
+    else rc=payload_check(ctx,cfg->size,false,true);
+    if (agree(fd,11,mode,rc)) return 2;
+    usleep(50000);
+    if (sender) rc=vram_quiet_check(ctx,cfg->size,false,true);
+    else rc=payload_check(ctx,cfg->size,false,true);
+    if (agree(fd,12,mode,rc)) return 2;
+    pending=true;
+    if (sender) {
+        struct gpup_request put={0};
+        params_from_golden(&put.base,base,64);
+        put.src_offset=src_offset; put.dst_offset=dst_offset;
+        put.bytes=bytes; put.window_bytes=cfg->size;
+        uint32_t jfs_ids[GPUP_MAX_QUEUES]={0};
+        struct gpuq_state states[GPUP_MAX_QUEUES]={{0}};
+        for (unsigned q=0;q<queues;q++) jfs_ids[q]=objects[q].jfs_id;
+        rc=backend->flush_put(backend_handle,jfs_ids,queues,&put,flush_polls,states);
+        for (unsigned q=0;q<queues && !rc;q++) {
+            if (states[q].error || states[q].op_status!=GPUP_QUIET_DONE ||
+                states[q].pi!=1 || states[q].sq_ci!=1 || states[q].cq_ci!=1) {
+                fprintf(stderr,"GPUP_FLUSH_UNEXPECTED q=%u status=%u pi=%u sq_ci=%u cq_ci=%u err=%u\n",
+                        q,states[q].op_status,states[q].pi,states[q].sq_ci,
+                        states[q].cq_ci,states[q].error);
+                rc=1;
+            }
+        }
+        for (unsigned q=0;q<queues && !rc;q++) {
+            uint32_t ex[16]={0},got[16]={0};
+            uint32_t off=q*bytes;
+            if (golden(ctx,bytes,src_offset+off,dst_offset+off,0,ex) ||
+                backend->read_wqe(backend_handle,q,0,got) ||
+                memcmp(ex,got,64)) {
+                fprintf(stderr,"GPUP_FLUSH_WQE_MISMATCH q=%u pi=0\n",q);
+                rc=1;
+            }
+        }
+        for (unsigned q=0;q<queues && !rc;q++) {
+            struct gpuq_request r=request_q(q,GPUQ_RECONCILE);
+            struct gpuq_response o;
+            r.pi=states[q].pi;
+            rc=ctl(ctx->urma_ctx,&r,&o);
+            if (!rc) {
+                r=request_q(q,GPUQ_ACK); r.pi=states[q].pi; r.ci=states[q].cq_ci;
+                rc=ctl(ctx->urma_ctx,&r,&o);
+            }
+        }
+        if (!rc) rc=vram_quiet_check(ctx,cfg->size,true,true);
+    }
+    if (agree(fd,13,mode,rc)) hold("GPU flush or CQ failed; no CPU rescue or unsafe release");
+    pending=false;
+    rc=0;
+    if (!sender) {
+        uint64_t end=now_ms()+TIMEOUT_MS;
+        do { rc=payload_check(ctx,cfg->size,true,false); if (!rc) break; usleep(1000); } while(now_ms()<end);
+        if (rc) payload_check(ctx,cfg->size,true,true);
+    }
+    if (agree(fd,14,mode,rc)) return 1;
+    printf("PASS_GPU_FLUSH: queues=%u bytes=%u total=%u src_offset=%u dst_offset=%u GPU_CQ=%u source_reused=1\n",
+           queues,bytes,check_bytes,src_offset,dst_offset,queues);
     return 0;
 }
 int main(int argc,char **argv) {
@@ -333,10 +503,27 @@ int main(int argc,char **argv) {
 #if !defined(__aarch64__) || __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
     fprintf(stderr,"Requires little-endian AArch64 target\n"); return 2;
 #endif
+    const char *op=getenv("GPUP_OP");
+    if (!op || !strcmp(op,"put")) { op_quiet=false; op_flush=false; }
+    else if (!strcmp(op,"quiet")) { op_quiet=true; op_flush=false; }
+    else if (!strcmp(op,"flush")) { op_quiet=false; op_flush=true; }
+    else { fprintf(stderr,"GPUP_OP must be put, quiet or flush\n"); return 2; }
     depth=get_env("GPUQ_DEPTH",1024,1024,4096);
     src_offset=get_env("GPUP_SRC_OFFSET",0,0,1024);
     dst_offset=get_env("GPUP_DST_OFFSET",0,0,1024);
     bytes=get_env("GPUP_BYTES",64,1,1024);
+    queues=get_env("GPUP_QUEUES",2,1,4);
+    if (!op_flush) queues=1;
+    batch=get_env("GPUP_BATCH",4,1,64);
+    quiet_polls=get_env("GPUP_QUIET_POLLS",200000,1,1000000000);
+    flush_polls=get_env("GPUP_FLUSH_POLLS",200000,1,1000000000);
+    if (op_flush) check_bytes=bytes*queues;
+    else if (op_quiet) check_bytes=bytes*batch;
+    else check_bytes=bytes;
+    if ((op_quiet && (uint64_t)bytes*batch > 1024u) ||
+        (op_flush && (uint64_t)bytes*queues > 1024u)) {
+        fprintf(stderr,"quiet/flush total bytes must be <= 1024\n"); return 2;
+    }
     if (depth&(depth-1)) return 2;
     signal(SIGPIPE,SIG_IGN);
     perftest_context_t ctx={0}; perftest_config_t cfg={0};
@@ -359,8 +546,10 @@ int main(int argc,char **argv) {
         setsockopt(cfg.comm.sock_fd[0],SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof(tv))) { rc=2;goto out; }
     if (check_remote_cfg(&cfg)) { rc=2; goto out; }
     rc=create_ctx(&ctx,&cfg); if (rc) goto out; created=true;
-    fprintf(stderr,"GPUP role=%s mode=%s source=VRAM depth=%u window=%u src=%u dst=%u bytes=%u\n",
-            cfg.comm.server_ip?"sender":"receiver",argv[1],depth,cfg.size,src_offset,dst_offset,bytes);
+    fprintf(stderr,"GPUP role=%s op=%s mode=%s source=VRAM depth=%u window=%u src=%u dst=%u bytes=%u queues=%u batch=%u polls=%u/%u\n",
+            cfg.comm.server_ip?"sender":"receiver",
+            op_flush?"flush":(op_quiet?"quiet":"put"),argv[1],
+            depth,cfg.size,src_offset,dst_offset,bytes,queues,batch,quiet_polls,flush_polls);
     rc=experiment(&ctx,&cfg,!strcmp(argv[1],"create"));
 out:
     if (pending) hold("pending DMA");
