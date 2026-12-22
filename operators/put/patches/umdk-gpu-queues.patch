@@ -1,3 +1,31 @@
+diff --git a/src/urma/hw/udma/include/udma_gpu_queue_api.h b/src/urma/hw/udma/include/udma_gpu_queue_api.h
+new file mode 100644
+index 0000000..00a3f65
+--- /dev/null
++++ b/src/urma/hw/udma/include/udma_gpu_queue_api.h
+@@ -0,0 +1,22 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef UDMA_GPU_QUEUE_API_H
++#define UDMA_GPU_QUEUE_API_H
++#include <stdint.h>
++#include "urma_types.h"
++#define GPUQ_ABI 0x47515131u
++/* Private opcode, pinned to the bundled provider patch. */
++#define GPUQ_CTL 14u
++enum gpuq_action { GPUQ_QUERY=0, GPUQ_CREATE, GPUQ_GOLDEN, GPUQ_RING,
++                   GPUQ_ACK, GPUQ_DESTROY, GPUQ_RECONCILE };
++struct gpuq_request {
++    uint32_t abi, action;
++    uint64_t sq_va, cq_va, jfs, jfc, wr;
++    uint32_t depth, pi, ci;
++};
++struct gpuq_response {
++    uint32_t abi, depth, jfs_id, jfc_id;
++    uint64_t jfs, jfc, cpu_db, cq_record, db_map_base;
++    uint32_t db_map_bytes;
++    uint32_t golden[16];
++};
++#endif
 diff --git a/src/urma/hw/udma/include/udma_u_ctl.h b/src/urma/hw/udma/include/udma_u_ctl.h
 index c2caf65..70f5b9d 100644
 --- a/src/urma/hw/udma/include/udma_u_ctl.h
@@ -31,7 +59,7 @@ index d885834..5f68943 100644
  	/* Command queue */
  	void *qbuf; /* Base virtual address of command buffer */
 diff --git a/src/urma/hw/udma/udma_u_ctl.c b/src/urma/hw/udma/udma_u_ctl.c
-index 8f623df..ddc58b7 100644
+index 8f623df..98fe091 100644
 --- a/src/urma/hw/udma/udma_u_ctl.c
 +++ b/src/urma/hw/udma/udma_u_ctl.c
 @@ -372,6 +372,8 @@ static urma_jfs_t *udma_u_create_jfs_ex(urma_context_t *ctx,
@@ -51,7 +79,7 @@ index 8f623df..ddc58b7 100644
  	jfs->sq.pi_type = cfg_ex->pi_type;
  	jfs->jfs_type = (uint32_t)cfg_ex->jetty_type;
  	jfs->sq.db.id = cfg_ex->id;
-@@ -1133,7 +1136,139 @@ static int udma_u_query_ae_aux_info(urma_context_t *ctx, urma_user_ctl_in_t *in,
+@@ -1133,7 +1136,140 @@ static int udma_u_query_ae_aux_info(urma_context_t *ctx, urma_user_ctl_in_t *in,
  	return ret;
  }
  
@@ -147,7 +175,8 @@ index 8f623df..ddc58b7 100644
 +        uint64_t buf[8]={0};
 +        bool dwqe=false;
 +        urma_jfs_wr_t *wr=(urma_jfs_wr_t *)(uintptr_t)r.wr;
-+        if (!wr || wr->opcode!=URMA_OPC_WRITE || wr->next || wr->flag.bs.inline_flag ||
++        if (!wr || (wr->opcode!=URMA_OPC_WRITE && wr->opcode!=URMA_OPC_READ) ||
++            wr->next || wr->flag.bs.inline_flag ||
 +            wr->rw.src.num_sge!=1 || wr->rw.dst.num_sge!=1 || !wr->tjetty) return EINVAL;
 +        shadow.gpu_queue=false; shadow.qbuf=buf; shadow.qbuf_curr=buf;
 +        shadow.qbuf_end=(char *)buf+64; shadow.pi=r.pi; shadow.ci=r.pi;
@@ -243,30 +272,3 @@ index ce53d9d..96d6b74 100644
  
  	if (udma_u_alloc_db(&udma_ctx->urma_ctx, &udma_ctx->db)) {
  		UDMA_LOG_ERR("Failed to alloc jfc db.\n");
-diff --git a/src/urma/hw/udma/include/udma_gpu_queue_api.h b/src/urma/hw/udma/include/udma_gpu_queue_api.h
-new file mode 100644
---- /dev/null
-+++ b/src/urma/hw/udma/include/udma_gpu_queue_api.h
-@@ -0,0 +1,22 @@
-+/* SPDX-License-Identifier: MIT */
-+#ifndef UDMA_GPU_QUEUE_API_H
-+#define UDMA_GPU_QUEUE_API_H
-+#include <stdint.h>
-+#include "urma_types.h"
-+#define GPUQ_ABI 0x47515131u
-+/* Private opcode, pinned to the bundled provider patch. */
-+#define GPUQ_CTL 14u
-+enum gpuq_action { GPUQ_QUERY=0, GPUQ_CREATE, GPUQ_GOLDEN, GPUQ_RING,
-+                   GPUQ_ACK, GPUQ_DESTROY, GPUQ_RECONCILE };
-+struct gpuq_request {
-+    uint32_t abi, action;
-+    uint64_t sq_va, cq_va, jfs, jfc, wr;
-+    uint32_t depth, pi, ci;
-+};
-+struct gpuq_response {
-+    uint32_t abi, depth, jfs_id, jfc_id;
-+    uint64_t jfs, jfc, cpu_db, cq_record, db_map_base;
-+    uint32_t db_map_bytes;
-+    uint32_t golden[16];
-+};
-+#endif

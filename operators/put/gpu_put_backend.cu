@@ -73,6 +73,15 @@ __global__ static void put_kernel(uint32_t *sq, gpuq_state *s,
     gpup_put_one(&ctx, &request);
 }
 
+__global__ static void get_kernel(uint32_t *sq, gpuq_state *s,
+                                  volatile uint32_t *db, gpup_get_request request,
+                                  uint32_t depth)
+{
+    if (blockIdx.x || threadIdx.x) return;
+    gpup_device_ctx ctx = {sq, s, db, depth};
+    gpup_get_one(&ctx, &request);
+}
+
 __global__ static void poll_kernel(const uint32_t *cq, gpuq_state *s,
                                    unsigned depth, unsigned jfs)
 {
@@ -214,6 +223,52 @@ static int put(void *handle, const gpup_request *request,
     return 0;
 }
 
+static int get(void *handle, const gpup_get_request *request,
+               gpuq_state *state, uint32_t wqe[16])
+{
+    backend *b = (backend *)handle;
+    gpuq_wire_params wire;
+    if (!b || !request || !state || !wqe || b->failed || b->inflight || !b->gpu_db ||
+        request->window_bytes > kPayloadBytes - 32u ||
+        gpup_prepare_get_wire(request, &wire)) return 1;
+    fprintf(stderr, "GPUP_GET_SUBMIT remote_src_offset=%u local_dst_offset=%u bytes=%u\n",
+            request->src_offset, request->dst_offset, request->bytes);
+    get_kernel<<<1, 1, 0, b->stream>>>(b->sq, b->state, b->gpu_db, *request, b->depth);
+    if (check(mcGetLastError(), "launch get") || wait_kernel(b)) {
+        b->failed = true;
+        return 1;
+    }
+    if (check(mcMemcpy(state, b->state, sizeof(*state), mcMemcpyDeviceToHost), "read state")) {
+        b->failed = true;
+        return 1;
+    }
+    if (state->error) {
+        fprintf(stderr, "GPUP_DEVICE_ERROR code=%u\n", state->error);
+        b->failed = true;
+        return 1;
+    }
+    if (check(mcMemcpy(wqe, b->sq + ((state->pi - 1u) & (b->depth - 1u)) * 16u,
+                       64, mcMemcpyDeviceToHost), "read WQE")) {
+        b->failed = true;
+        return 1;
+    }
+    fprintf(stderr, "GPU_RING pi=%u\n", state->pi);
+    return 0;
+}
+
+static int read_payload(void *handle, uint32_t offset, void *host, uint32_t bytes)
+{
+    backend *b = (backend *)handle;
+    if (!b || !host || !bytes || b->failed || b->inflight ||
+        offset > kPayloadBytes || bytes > kPayloadBytes - offset) return 1;
+    if (check(mcMemcpy(host, b->payload + offset, bytes, mcMemcpyDeviceToHost),
+              "read payload")) {
+        b->failed = true;
+        return 1;
+    }
+    return 0;
+}
+
 static int poll(void *handle, unsigned jfs, gpuq_state *state)
 {
     backend *b = (backend *)handle;
@@ -235,10 +290,11 @@ static int poll(void *handle, unsigned jfs, gpuq_state *state)
     return 0;
 }
 
-extern "C" const gpup_backend_api *gpup_get_backend_v1()
+extern "C" const gpup_backend_api *gpup_get_backend_v2()
 {
     static const gpup_backend_api api = {
-        GPUP_BACKEND_ABI, open_backend, attach_db, init_payload, put, poll, close_backend
+        GPUP_BACKEND_ABI, open_backend, attach_db, init_payload, put, get,
+        read_payload, poll, close_backend
     };
     return &api;
 }

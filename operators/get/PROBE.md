@@ -2,7 +2,7 @@
 
 **目标语义：** GPU 生成一个 URMA READ 请求，从远端注册区读取一段数据到本地 GPU 显存；本地 CQE 到达后，目标 GPU buffer 内容正确且可见。
 
-**当前状态：** 只有验收设计；当前 UBGDA `feat/put` 只实现 WRITE。DeepEP V2 GIN wrapper 有 `get`，但本仓固定 UCCL-EP low-latency dispatch/combine 数据路径没有将网络 GET 识别为第一阶段必需调用，因此它不阻挡先打通 put/signal/completion。
+**当前状态：** 已补齐 `GPUP_OP=get`：`queue_codec.h::gpuq_encode_read` 生成 READ WQE，`gpu_put_device.cuh::gpup_get_one` 在 GPU SQ 发布并敲门铃，`gpu_put_backend.cu::get/read_payload` 走本地显存落点读取，`gpu_put_probe.c` 做 provider golden 对照、敲铃前显存不变检查、CQE 后本地 VRAM payload/guard 检查；provider patch 的 `GPUQ_GOLDEN` 已允许 `URMA_OPC_READ`。`test_put_codec` 增加了 64 组 READ 动态编码与范围检查。**尚未在目标 MACA/UDMA 上编译和实机验证。** DeepEP V2 GIN wrapper 有 `get`，但本仓固定 UCCL-EP low-latency dispatch/combine 数据路径没有将网络 GET 识别为第一阶段必需调用，因此它不阻挡先打通 put/signal/completion。
 
 ## 逐步做什么
 
@@ -35,3 +35,7 @@ CPU READ 对照成功；GPU READ WQE 与 UMDK golden 一致；敲铃前无本地
 - DeepEP API surface：`third_party/upstream_deepep_v2/deep_ep/include/deep_ep/comm/handle.cuh::NCCLGin::get`。
 - UDMA WQE 来源：`third_party/umdk/src/urma/hw/udma/udma_u_jfs.c` 的 `URMA_OPC_READ` 编码分支及 `udma_fill_read_sqe`。
 - 目标设备 READ 能力、GPU target buffer 的注册/映射、地址权限以及 CQE 后 GPU cache 可见性都待实机验证。
+
+## 已实现运行入口
+
+两端启动前设置 `GPUQ_EXPERIMENTAL=1`，发送端另设 `GPUP_ENABLE_MMIO=1`、`GPUP_OP=get`、`GPUP_SRC_OFFSET=<远端源偏移>`、`GPUP_DST_OFFSET=<本地显存目标偏移>`、`GPUP_BYTES=<1..1024>`（窗口 1024）。发送端期望本地 VRAM 目标区从初始 pattern 变为接收端 `0xa5` 源窗口内容，其余 region/guard 不变；接收端源窗口在 GET 后必须保持不变。仍沿用 `feat/put` 的 `run_put.sh create|run` 与 `GPUQ_DEPTH=1024`。先做 CPU READ perftest 对照，再在目标机运行；`INCONCLUSIVE_HOLD` 处理规则不变。
