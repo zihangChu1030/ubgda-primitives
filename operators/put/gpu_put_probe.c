@@ -25,14 +25,17 @@
 #include "gpu_put_backend_api.h"
 #define GUARD 16u
 #define TIMEOUT_MS 5000u
+/* Low 32 bits all ones so default delta=1 checks carry into the high dword. */
+#define TAIL_INIT 0x11223344ffffffffULL
 static const struct gpup_backend_api *backend;
 static void *backend_lib, *backend_handle;
 static struct gpuq_response objects;
 static urma_token_id_t *payload_token;
 static urma_target_seg_t *payload_seg;
 static uint64_t payload_va;
-static bool pending;
-static unsigned depth=1024, src_offset, dst_offset, bytes=64;
+static bool pending, op_tail;
+static unsigned depth=1024, src_offset, dst_offset, bytes=64, tail_offset=256;
+static uint64_t tail_delta=1;
 static uint64_t now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -95,6 +98,15 @@ static unsigned get_env(const char *name,unsigned fallback,unsigned lo,unsigned 
         fprintf(stderr,"Invalid %s: range %u..%u\n",name,lo,hi); exit(2);
     }
     return (unsigned)n;
+}
+static uint64_t get_env_u64(const char *name,uint64_t fallback) {
+    const char *s=getenv(name); char *end=NULL;
+    if (!s) return fallback;
+    errno=0; unsigned long long n=strtoull(s,&end,0);
+    if (errno || !*s || *end) {
+        fprintf(stderr,"Invalid %s\n",name); exit(2);
+    }
+    return (uint64_t)n;
 }
 static int ctl(urma_context_t *ctx,struct gpuq_request *r,struct gpuq_response *o) {
     r->abi=GPUQ_ABI;
@@ -194,11 +206,41 @@ static void make_wr(perftest_context_t *ctx,unsigned size,
     wr->rw.dst.sge=dst; wr->rw.dst.num_sge=1;
     wr->tjetty=ctx->import_tjfr[0];
 }
+static void make_wr_tail(perftest_context_t *ctx,unsigned size,
+                         unsigned source_offset,unsigned target_offset,
+                         unsigned tail_off,uint64_t delta,
+                         urma_jfs_wr_t *wr,urma_sge_t *src,urma_sge_t dst[2]) {
+    memset(wr,0,sizeof(*wr)); memset(src,0,sizeof(*src));
+    memset(dst,0,2*sizeof(dst[0]));
+    src->addr=payload_va+GUARD+source_offset;
+    src->len=size; src->tseg=payload_seg;
+    dst[0].addr=ctx->remote_seg[0].ubva.va+GUARD+target_offset;
+    dst[0].len=size; dst[0].tseg=ctx->import_tseg[0];
+    dst[1].addr=ctx->remote_seg[0].ubva.va+GUARD+tail_off;
+    dst[1].len=8; dst[1].tseg=ctx->import_tseg[0];
+    wr->opcode=URMA_OPC_WRITE_ATOMIC; wr->flag.bs.complete_enable=1;
+    wr->rw.src.sge=src; wr->rw.src.num_sge=1;
+    wr->rw.dst.sge=dst; wr->rw.dst.num_sge=2;
+    wr->rw.notify_data=delta;
+    wr->tjetty=ctx->import_tjfr[0];
+}
 static int golden(perftest_context_t *ctx, unsigned size,
                   unsigned source_offset,unsigned target_offset,
                   uint32_t pi,uint32_t words[16]) {
     urma_jfs_wr_t wr; urma_sge_t src,dst;
     make_wr(ctx,size,source_offset,target_offset,&wr,&src,&dst);
+    struct gpuq_request r=request(GPUQ_GOLDEN);
+    struct gpuq_response o;
+    r.wr=(uintptr_t)&wr; r.pi=pi;
+    if (ctl(ctx->urma_ctx,&r,&o)) return 1;
+    memcpy(words,o.golden,64); return 0;
+}
+static int golden_tail(perftest_context_t *ctx,unsigned size,
+                       unsigned source_offset,unsigned target_offset,
+                       unsigned tail_off,uint64_t delta,
+                       uint32_t pi,uint32_t words[16]) {
+    urma_jfs_wr_t wr; urma_sge_t src,dst[2];
+    make_wr_tail(ctx,size,source_offset,target_offset,tail_off,delta,&wr,&src,dst);
     struct gpuq_request r=request(GPUQ_GOLDEN);
     struct gpuq_response o;
     r.wr=(uintptr_t)&wr; r.pi=pi;
@@ -238,53 +280,133 @@ static int payload_check(perftest_context_t *ctx,unsigned window,bool changed,bo
     }
     return 0;
 }
+static void receiver_init_tail(perftest_context_t *ctx,unsigned window) {
+    receiver_init(ctx,window);
+    unsigned char *p=(unsigned char *)ctx->local_buf[0]+GUARD+tail_offset;
+    for (unsigned i=0;i<8u;i++) p[i]=(unsigned char)(TAIL_INIT>>(8u*i));
+    __sync_synchronize();
+}
+static uint64_t load_tail_u64(const volatile unsigned char *p) {
+    uint64_t v=0;
+    for (unsigned i=0;i<8u;i++) v|=(uint64_t)p[i]<<(8u*i);
+    return v;
+}
+static int payload_check_tail(perftest_context_t *ctx,unsigned window,
+                              bool changed,bool report) {
+    volatile unsigned char *p=ctx->local_buf[0];
+    uint64_t tail_want=changed ? TAIL_INIT+tail_delta : TAIL_INIT;
+    __sync_synchronize();
+    for (size_t n=0;n<window+2u*GUARD;n++) {
+        unsigned char want=0xcc;
+        if (n>=GUARD && n<GUARD+window) {
+            unsigned off=(unsigned)n-GUARD;
+            if (off>=tail_offset && off-tail_offset<8u) {
+                unsigned k=off-tail_offset;
+                want=(unsigned char)(tail_want>>(8u*k));
+            } else if (changed && off>=dst_offset && off-dst_offset<bytes) {
+                want=gpup_pattern(src_offset+off-dst_offset);
+            } else {
+                want=0xa5;
+            }
+        }
+        if (p[n]!=want) {
+            if (report) fprintf(stderr,"GPUP_TAIL_DATA_MISMATCH offset=%zu got=%02x want=%02x\n",
+                                n,(unsigned)p[n],want);
+            return 1;
+        }
+    }
+    return 0;
+}
+static int tail_wait_check(perftest_context_t *ctx,unsigned window,bool report) {
+    volatile unsigned char *p=(volatile unsigned char *)ctx->local_buf[0]+GUARD+tail_offset;
+    uint64_t expect=TAIL_INIT+tail_delta,got=0;
+    uint64_t end=now_ms()+TIMEOUT_MS;
+    do {
+        __sync_synchronize();
+        got=load_tail_u64(p);
+        if (got==expect) break;
+        usleep(1000);
+    } while (now_ms()<end);
+    if (got!=expect) {
+        if (report) fprintf(stderr,"GPUP_TAIL_TIMEOUT got=0x%016"PRIx64" want=0x%016"PRIx64"\n",
+                            (uint64_t)got,(uint64_t)expect);
+        return 1;
+    }
+    __sync_synchronize();
+    return payload_check_tail(ctx,window,true,report);
+}
 static int experiment(perftest_context_t *ctx,perftest_config_t *cfg,bool create_only) {
     bool sender=cfg->comm.server_ip!=NULL;
+    unsigned mode=op_tail?2u:1u;
     int fd=cfg->comm.sock_fd[0],rc=0;
     struct gpuq_state state={0};
     uint32_t wqe[16]={0},expected[16]={0},base[16]={0};
     if ((uint64_t)cfg->size+2u*GUARD>ctx->buf_size ||
         src_offset>cfg->size || dst_offset>cfg->size ||
-        bytes>cfg->size-src_offset || bytes>cfg->size-dst_offset) {
-        fprintf(stderr,"GPUP_INVALID_WINDOW: size=%u src=%u dst=%u bytes=%u local_buf=%"PRIu64"\n",
-                cfg->size,src_offset,dst_offset,bytes,ctx->buf_size); rc=2;
+        bytes>cfg->size-src_offset || bytes>cfg->size-dst_offset ||
+        (op_tail && (tail_offset>cfg->size || cfg->size-tail_offset<8u ||
+                     (tail_offset&7u) ||
+                     (((uint64_t)dst_offset+bytes>tail_offset) &&
+                      ((uint64_t)tail_offset+8u>dst_offset))))) {
+        fprintf(stderr,"GPUP_INVALID_WINDOW: op=%s size=%u src=%u dst=%u bytes=%u tail=%u local_buf=%"PRIu64"\n",
+                op_tail?"put_tail_add":"put",cfg->size,src_offset,dst_offset,bytes,
+                tail_offset,ctx->buf_size); rc=2;
     }
-    if (agree(fd,1,1,rc)) return 2;
-    uint32_t local[5]={htonl(src_offset),htonl(dst_offset),htonl(bytes),
-                       htonl(cfg->size),htonl(create_only)},remote[5];
+    if (agree(fd,1,mode,rc)) return 2;
+    uint32_t local[8]={htonl(src_offset),htonl(dst_offset),htonl(bytes),
+                       htonl(cfg->size),htonl(create_only),
+                       htonl(op_tail?tail_offset:0u),
+                       htonl(op_tail?(uint32_t)tail_delta:0u),
+                       htonl(op_tail?(uint32_t)(tail_delta>>32):0u)},remote[8];
     if (send_all(fd,local,sizeof(local)) || recv_all(fd,remote,sizeof(remote)) || memcmp(local,remote,sizeof(local))) return 2;
     if (sender) rc=create_gpu_queues(ctx,cfg);
-    if (agree(fd,2,1,rc)) return 2;
+    if (agree(fd,2,mode,rc)) return 2;
     if (create_only) { puts("PASS_GPUP_CREATE: VRAM queues/source and GPU DB mapping ready; no MMIO store"); return 0; }
     if (sender) {
         rc=backend->init_payload(backend_handle,cfg->size);
         if (rc) hold("GPU payload initializer may still access VRAM");
     }
+    else if (op_tail) receiver_init_tail(ctx,cfg->size);
     else receiver_init(ctx,cfg->size);
-    if (agree(fd,10,1,rc)) return 2;
+    if (agree(fd,10,mode,rc)) return 2;
     if (sender) {
         rc=golden(ctx,64,0,0,0,base);
-        if (!rc) rc=golden(ctx,bytes,src_offset,dst_offset,0,expected);
+        if (!rc && op_tail) {
+            if (golden_tail(ctx,bytes,src_offset,dst_offset,tail_offset,tail_delta,0,expected)) {
+                fprintf(stderr,"BLOCKED_ATOMIC_ADD_CAP: provider golden rejected URMA_OPC_WRITE_ATOMIC (requires atomic_add_en + patched provider)\n");
+                rc=2;
+            }
+        } else if (!rc) rc=golden(ctx,bytes,src_offset,dst_offset,0,expected);
         if (!rc) {
             rc=backend->poll(backend_handle,objects.jfs_id,&state);
             if (rc) hold("GPU CQ preflight may still access VRAM");
         }
         if (!rc && (state.pi || state.sq_ci || state.cq_ci)) rc=1;
     }
-    else rc=payload_check(ctx,cfg->size,false,true);
-    if (agree(fd,11,1,rc)) return 2;
+    else rc=op_tail?payload_check_tail(ctx,cfg->size,false,true):
+                   payload_check(ctx,cfg->size,false,true);
+    if (agree(fd,11,mode,rc)) return 2;
     usleep(50000);
-    rc=sender?0:payload_check(ctx,cfg->size,false,true);
-    if (agree(fd,12,1,rc)) return 2;
+    rc=sender?0:(op_tail?payload_check_tail(ctx,cfg->size,false,true):
+                       payload_check(ctx,cfg->size,false,true));
+    if (agree(fd,12,mode,rc)) return 2;
     pending=true;
     if (sender) {
         struct gpup_request put={0};
         params_from_golden(&put.base,base,64);
+        if (op_tail) {
+            put.tail_op=1;
+            put.base.atomic_token_id=put.base.segment_id;
+            put.base.atomic_token_value=put.base.token & 0xffffffu;
+            put.tail_offset=tail_offset;
+            put.notify_data=tail_delta;
+        }
         put.src_offset=src_offset; put.dst_offset=dst_offset;
         put.bytes=bytes; put.window_bytes=cfg->size;
         rc=backend->put(backend_handle,&put,&state,wqe);
         if (!rc && (state.pi!=1 || state.sq_ci || state.cq_ci || memcmp(wqe,expected,64))) {
-            fprintf(stderr,"GPUP_WQE_MISMATCH pi=%u ci=%u\n",state.pi,state.sq_ci);
+            fprintf(stderr,"GPUP_WQE_MISMATCH op=%s pi=%u ci=%u\n",
+                    op_tail?"put_tail_add":"put",state.pi,state.sq_ci);
             for (unsigned i=0;i<16;i++) fprintf(stderr,"dw%02u gpu=%08x cpu=%08x\n",i,wqe[i],expected[i]);
             rc=1;
         }
@@ -306,17 +428,27 @@ static int experiment(perftest_context_t *ctx,perftest_config_t *cfg,bool create
             }
         }
     }
-    if (agree(fd,13,1,rc)) hold("GPU put or CQ failed; no CPU rescue or unsafe release");
+    if (!sender && op_tail) rc=tail_wait_check(ctx,cfg->size,true);
+    if (agree(fd,13,mode,rc))
+        hold(op_tail?"GPU put_tail_add, tail or CQ failed; no CPU rescue or unsafe release":
+                      "GPU put or CQ failed; no CPU rescue or unsafe release");
     pending=false;
     rc=0;
     if (!sender) {
-        uint64_t end=now_ms()+TIMEOUT_MS;
-        do { rc=payload_check(ctx,cfg->size,true,false); if (!rc) break; usleep(1000); } while(now_ms()<end);
-        if (rc) payload_check(ctx,cfg->size,true,true);
+        if (op_tail) rc=tail_wait_check(ctx,cfg->size,true);
+        else {
+            uint64_t end=now_ms()+TIMEOUT_MS;
+            do { rc=payload_check(ctx,cfg->size,true,false); if (!rc) break; usleep(1000); } while(now_ms()<end);
+            if (rc) payload_check(ctx,cfg->size,true,true);
+        }
     }
-    if (agree(fd,14,1,rc)) return 1;
-    printf("PASS_GPU_PUT: bytes=%u src_offset=%u dst_offset=%u GPU_WQE=1 GPU_DB=1 GPU_CQ=1 source=VRAM\n",
-           bytes,src_offset,dst_offset);
+    if (agree(fd,14,mode,rc)) return 1;
+    if (op_tail)
+        printf("PASS_GPU_PUT_TAIL_ADD: bytes=%u src_offset=%u dst_offset=%u tail_offset=%u delta=%"PRIu64" GPU_WQE=1 GPU_DB=1 GPU_CQ=1 tail_exact=1 payload_after_tail=1 source=VRAM\n",
+               bytes,src_offset,dst_offset,tail_offset,(uint64_t)tail_delta);
+    else
+        printf("PASS_GPU_PUT: bytes=%u src_offset=%u dst_offset=%u GPU_WQE=1 GPU_DB=1 GPU_CQ=1 source=VRAM\n",
+               bytes,src_offset,dst_offset);
     return 0;
 }
 int main(int argc,char **argv) {
@@ -333,10 +465,20 @@ int main(int argc,char **argv) {
 #if !defined(__aarch64__) || __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
     fprintf(stderr,"Requires little-endian AArch64 target\n"); return 2;
 #endif
+    const char *op=getenv("GPUP_OP");
+    if (!op || !strcmp(op,"put")) op_tail=false;
+    else if (!strcmp(op,"put_tail_add")) op_tail=true;
+    else { fprintf(stderr,"GPUP_OP must be put or put_tail_add\n"); return 2; }
     depth=get_env("GPUQ_DEPTH",1024,1024,4096);
     src_offset=get_env("GPUP_SRC_OFFSET",0,0,1024);
     dst_offset=get_env("GPUP_DST_OFFSET",0,0,1024);
     bytes=get_env("GPUP_BYTES",64,1,1024);
+    tail_offset=get_env("GPUP_TAIL_OFFSET",256,0,1024);
+    tail_delta=get_env_u64("GPUP_TAIL_DELTA",1);
+    if (op_tail && (!tail_delta || (tail_offset&7u))) {
+        fprintf(stderr,"put_tail_add requires 8-byte aligned GPUP_TAIL_OFFSET and nonzero GPUP_TAIL_DELTA\n");
+        return 2;
+    }
     if (depth&(depth-1)) return 2;
     signal(SIGPIPE,SIG_IGN);
     perftest_context_t ctx={0}; perftest_config_t cfg={0};
@@ -359,8 +501,9 @@ int main(int argc,char **argv) {
         setsockopt(cfg.comm.sock_fd[0],SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof(tv))) { rc=2;goto out; }
     if (check_remote_cfg(&cfg)) { rc=2; goto out; }
     rc=create_ctx(&ctx,&cfg); if (rc) goto out; created=true;
-    fprintf(stderr,"GPUP role=%s mode=%s source=VRAM depth=%u window=%u src=%u dst=%u bytes=%u\n",
-            cfg.comm.server_ip?"sender":"receiver",argv[1],depth,cfg.size,src_offset,dst_offset,bytes);
+    fprintf(stderr,"GPUP role=%s op=%s mode=%s source=VRAM depth=%u window=%u src=%u dst=%u bytes=%u tail=%u delta=%"PRIu64"\n",
+            cfg.comm.server_ip?"sender":"receiver",op_tail?"put_tail_add":"put",argv[1],
+            depth,cfg.size,src_offset,dst_offset,bytes,tail_offset,(uint64_t)tail_delta);
     rc=experiment(&ctx,&cfg,!strcmp(argv[1],"create"));
 out:
     if (pending) hold("pending DMA");

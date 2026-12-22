@@ -19,13 +19,15 @@ __device__ static inline int gpup_put_one(const gpup_device_ctx *ctx,
     gpuq_state *s = ctx->state;
     gpuq_wire_params wire;
     if (s->error || s->pi != s->sq_ci || !ctx->db ||
-        gpup_prepare_wire(request, &wire)) {
+        (request->tail_op ? gpup_prepare_tail_wire(request, &wire) :
+                            gpup_prepare_wire(request, &wire))) {
         s->error = 4;
         return 1;
     }
     uint32_t pi = s->pi;
     uint32_t w[16];
-    gpuq_encode(w, &wire, pi, ctx->depth, 0, 1);
+    if (request->tail_op) gpuq_encode_tail_add(w, &wire, pi, ctx->depth);
+    else gpuq_encode(w, &wire, pi, ctx->depth, 0, 1);
     volatile uint32_t *dst = ctx->sq + (pi & (ctx->depth - 1u)) * 16u;
     for (unsigned j = 1; j < 16; j++) dst[j] = w[j];
     __threadfence_system();

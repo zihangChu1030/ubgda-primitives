@@ -188,9 +188,12 @@ static int put(void *handle, const gpup_request *request,
     gpuq_wire_params wire;
     if (!b || !request || !state || !wqe || b->failed || b->inflight || !b->gpu_db ||
         request->window_bytes > kPayloadBytes - 32u ||
-        gpup_prepare_wire(request, &wire)) return 1;
-    fprintf(stderr, "GPUP_SUBMIT src_offset=%u dst_offset=%u bytes=%u\n",
-            request->src_offset, request->dst_offset, request->bytes);
+        (request->tail_op ? gpup_prepare_tail_wire(request, &wire) :
+                            gpup_prepare_wire(request, &wire))) return 1;
+    fprintf(stderr, "GPUP_SUBMIT op=%s src_offset=%u dst_offset=%u bytes=%u tail_offset=%u delta=%llu\n",
+            request->tail_op ? "put_tail_add" : "put",
+            request->src_offset, request->dst_offset, request->bytes,
+            request->tail_offset, (unsigned long long)request->notify_data);
     put_kernel<<<1, 1, 0, b->stream>>>(b->sq, b->state, b->gpu_db, *request, b->depth);
     if (check(mcGetLastError(), "launch put") || wait_kernel(b)) {
         b->failed = true;

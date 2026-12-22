@@ -13,7 +13,7 @@
 | `wait_signal` | DeepEP `gin.waitSignal` / UCCL-EP 接收计数轮询 | GPU 等远端 signal/计数达到指定 sequence，之后按 acquire 语义读 payload | `feat/wait_signal` | 本文档定义验收；设备端 signal polling 尚待实现 |
 | `quiet` | UCCL-GIN `quiet` | 对某条发送队列排空先前请求；返回后本地 source buffer 可复用 | `feat/quiet` | 本文档定义验收；设备端 CQ drain 尚待实现 |
 | `flush` | DeepEP `gin.flush` / UCCL-GIN `flush` | 一个 GPU cooperative group 排空其负责的所有队列 | `feat/flush` | 本文档定义验收；多队列 cooperative 路径尚待实现 |
-| `put_tail_add` | UCCL-GIN `put_tail_add` | payload WRITE 与远端计数更新能否有序融合为一个硬件请求 | `feat/put_tail_add` | 可选优化；必须等 `put` 和 `signal_add` 独立通过 |
+| `put_tail_add` | UCCL-GIN `put_tail_add` | payload WRITE 与远端计数更新能否有序融合为一个硬件请求 | `feat/put_tail_add` | 已补 provider 0x19 backport/golden + GPU 融合 WQE + tail/payload 探针；未实机验证，capability 未确认 |
 | `get` | DeepEP `gin.get` | GPU 发起远端 READ，并在本地 GPU destination 收到完成数据 | `feat/get` | DeepEP API 有此调用；不是当前 UCCL-EP LL 主路径门槛 |
 
 DeepEP V2 的 GIN wrapper 还暴露 `get` 和 `flush_async`，但当前 UCCL-EP low-latency dispatch/combine 的远端数据面扫描没有把网络 `get` 识别为第一阶段必需操作；`flush_async` 也需要独立的异步 request 生命周期契约。因此先把它们列为候选，不挡住第一阶段 put/signal/wait/completion 验证。
