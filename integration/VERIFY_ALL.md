@@ -24,7 +24,8 @@
 - 启动器按 `GPUP_OP` 路由检查 PASS（`get`/`put`/`quiet` 等进入各自 usage 路径；非法 op 被拒绝）；
 - unified provider patch 在 pinned `UMDK_Metax_snapshot` 上 `git apply --check` + `git apply` PASS；
 - unified provider 的 `BETA_UDMA_SO` 编译 PASS，`stage_runtime.py` 产物包含 `liburma.so.0`/`liburma-udma.so`；
-- 统一 `gpu_queue_api.h` 已同步到 provider 与 8 个 variant。
+- 统一 `gpu_queue_api.h` 已同步到 provider 与 8 个 variant；
+- `signal_add` variant 已合入 `origin/feat/signal_add-modified`（`6a6978b` probe changed 状态修复、`0062fd8` 多 WQEBB CQE entry_idx 修复），CPU 测试、source check 与集成 host probe 重新验证通过。
 
 **尚未验证（必须在目标机执行）：**
 

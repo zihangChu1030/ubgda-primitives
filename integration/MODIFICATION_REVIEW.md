@@ -35,3 +35,29 @@
 - 新分支 `integration/all-primitives` 从 `origin/feat/flush-modified` 出发，保留上述两笔修改。
 - 不修改 `main`、`feat/put`、`feat/put_value` 或任何已有 `feat/*` 分支；其余原语按各自最新已验证分支原样收进 `integration/primitives/`。
 - 统一 provider 补丁在 `feat/put_tail_add` 补丁的基础上合并了 WRITE（含 inline）、READ、FADD 的 golden 生成，以及支持 2-WQEBB FAA 的 ACK 条件；统一了 `gpu_queue_api.h` 的响应布局。该统一补丁已通过应用与 `BETA_UDMA_SO` 编译，但仍需目标机最终联调确认。
+
+## 追加审查：`origin/feat/signal_add-modified`（2026-12-23 发现并合入）
+
+审查对象：`origin/feat/signal_add-modified`（`0062fd8`，包含 `feat/signal_add` 之上的 `6a6978b`、`0062fd8` 两笔提交）。
+
+### 1. `6a6978b` fix(probe): add missing 'changed' state to signal_payload_check
+
+**结论：合理，已合入。**
+
+- 原探针 `signal_payload_check` 无条件期望 counter 区域已经是 operand，导致目标机在 GPU 提交 FAA 前的 phase-11/12 预检查就报 `GPUP_SIGNAL_MISMATCH got=00 want=<operand>`。
+- 修改加入 `changed` 状态：预提交检查（`changed=false`）期望零初始化 counter，最终轮询/失败诊断（`changed=true`）期望 operand，与 put 路径的 `payload_check(...,changed,report)` 语义一致。
+- 提交说明记录在目标机验证：修复后 R1/R2/R3 三组 `signal_add` 均 `PASS_GPU_SIGNAL_ADD` 且退出码 0（2026-12-22），`PASS_CODEC` 与 `PASS_SIGNAL_ADD_CODEC` 单测保持绿色。
+
+### 2. `0062fd8` fix(codec): accept any CQE entry_idx covered by a multi-WQEBB request
+
+**结论：合理，已合入。**
+
+- 原 `gpuq_consume_bb` 要求 CQE `entry_idx` 等于请求首 WQEBB 的索引；目标硬件 `udmac0d1e2` 对 2-WQEBB FAA 上报最后一个 WQEBB（`entry_idx=pi+1`），导致第一次运行成功完成却被判成 `GPUP_CQE_ERROR code=3`。
+- 修改接受落在 `[sq_ci, sq_ci + wqe_bb)` 环形覆盖范围内的任意 `entry_idx`（按 `depth` 做 wrap 判断）；1-WQEBB 路径行为不变。与 UMDK `udma_u_post_one_wr` 为多 BB WQE 的每个 BB 槽位都填写 `wrid[]` 的语义一致。
+- 提交说明记录目标机验证：`signal_add` R1 `0x1/8B`、R2 `0x5a5a5a5a/8B`、R3 `0xffffffff/4B` 均 `PASS_GPU_SIGNAL_ADD` 退出码 0（2026-12-22）；`PASS_CODEC`、`PASS_SIGNAL_ADD_CODEC` 保持绿色。
+
+### 集成处理
+
+- `integration/primitives/signal_add/gpu_put_probe.c` 与 `queue_codec.h` 已更新为 `origin/feat/signal_add-modified` 的版本；统一 `gpu_queue_api.h`、脚本路径修正保持不变。
+- `integration/manifest.json` 已把 `signal_add` 的 `source_ref`/`source_commit` 更新为 `origin/feat/signal_add-modified` / `0062fd8...`，并把该 ref 记录到 `observed_refs`。
+- 集成层未在目标机硬件上重跑该分支；上述硬件通过记录来自上游提交说明，最终以集成探针的目标机日志为准。

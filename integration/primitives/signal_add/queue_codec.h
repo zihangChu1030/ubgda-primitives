@@ -77,9 +77,20 @@ GPUQ_HD static inline int gpuq_consume_bb(struct gpuq_state *s, const uint32_t c
     if ((c[0]>>16) || (c[0]&0x83u)) { s->error=1; return -1; }
     if (((c[1]>>16)|((c[2]&15u)<<16))!=jfs_id) { s->error=2; return -2; }
     if (!wqe_bb || wqe_bb>depth || s->sq_ci==s->pi ||
-        wqe_bb>s->pi-s->sq_ci ||
-        (c[1]&(depth-1))!=(s->sq_ci&(depth-1))) {
+        wqe_bb>s->pi-s->sq_ci) {
         s->error=3; return -3;
+    }
+    /* HW reports the CQE entry_idx of any WQEBB covered by the request
+     * (observed on udmac0d1e2: last BB for 2-BB FAA, entry_idx=pi+1).
+     * The user lib fills wrid for every BB of a multi-BB WQE, so accept
+     * any covered index. */
+    {
+        uint32_t gq_idx=c[1]&(depth-1);
+        uint32_t gq_first=s->sq_ci&(depth-1);
+        uint32_t gq_hit=0;
+        for (uint32_t i=0;i<wqe_bb;i++)
+            if (gq_idx==((gq_first+i)&(depth-1))) { gq_hit=1; break; }
+        if (!gq_hit) { s->error=3; return -3; }
     }
     s->sq_ci+=wqe_bb; s->cq_ci++;
     return 1;

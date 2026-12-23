@@ -36,8 +36,17 @@
                                                     "signal_add"
                                                 ],
                                         "path":  "integration/primitives/signal_add",
-                                        "source_ref":  "feat/signal_add",
-                                        "source_commit":  "b97a16b53c48f2e46a302189a937443a1e518150"
+                                        "source_ref":  "origin/feat/signal_add-modified",
+                                        "source_commit":  "0062fd8c9cba7d611d1aa6c41a1c46233d674675",
+                                        "included_commits":  [
+                                                                 "b97a16b",
+                                                                 "6a6978b",
+                                                                 "0062fd8"
+                                                             ],
+                                        "hardware_verified_commits":  [
+                                                                          "6a6978b: signal_payload_check changed-state fix, R1-R3 PASS_GPU_SIGNAL_ADD on 2026-12-22",
+                                                                          "0062fd8: accept any CQE entry_idx covered by multi-WQEBB request, R1-R3 PASS_GPU_SIGNAL_ADD on 2026-12-22"
+                                                                      ]
                                     },
                      "wait":  {
                                   "ops":  [
@@ -97,6 +106,8 @@
                           "origin/feat/flush-modified":  "3b9a877c8ea872a0b7b0d56332549029069e02f3",
                           "origin/feat/flush":  "469d7341c87675f77ba4489eb0a17db17ae8b7a4",
                           "origin/feat/put":  "dc03a88614134402f96aafa295a580916007797b",
-                          "origin/feat/wait":  "8096ecf34eee7e964411dbb80a12ce3ed639f6d8"
-                      }
+                          "origin/feat/wait":  "8096ecf34eee7e964411dbb80a12ce3ed639f6d8",
+                          "origin/feat/signal_add-modified":  "0062fd8c9cba7d611d1aa6c41a1c46233d674675"
+                      },
+    "updated_at":  "2026-12-23"
 }

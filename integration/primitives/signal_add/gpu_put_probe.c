@@ -247,7 +247,7 @@ static void receiver_init_signal(perftest_context_t *ctx,unsigned window) {
     memset((unsigned char *)ctx->local_buf[0]+GUARD+dst_offset,0,bytes);
     __sync_synchronize();
 }
-static int signal_payload_check(perftest_context_t *ctx,unsigned window,bool report) {
+static int signal_payload_check(perftest_context_t *ctx,unsigned window,bool changed,bool report) {
     volatile unsigned char *p=ctx->local_buf[0];
     __sync_synchronize();
     for (size_t n=0;n<window+2u*GUARD;n++) {
@@ -255,7 +255,7 @@ static int signal_payload_check(perftest_context_t *ctx,unsigned window,bool rep
         if (n>=GUARD && n<GUARD+window) {
             unsigned off=(unsigned)n-GUARD;
             want=(off>=dst_offset && off-dst_offset<bytes) ?
-                (unsigned char)((signal_value>>(8u*(off-dst_offset)))&0xffu) : 0xa5;
+                (changed ? (unsigned char)((signal_value>>(8u*(off-dst_offset)))&0xffu) : 0x00u) : 0xa5;
         }
         if (p[n]!=want) {
             if (report) fprintf(stderr,"GPUP_SIGNAL_MISMATCH offset=%zu got=%02x want=%02x\n",
@@ -363,12 +363,12 @@ static int experiment(perftest_context_t *ctx,perftest_config_t *cfg,bool create
         }
         if (!rc && (state.pi || state.sq_ci || state.cq_ci)) rc=1;
     }
-    else rc=op_signal?signal_payload_check(ctx,cfg->size,true):
+    else rc=op_signal?signal_payload_check(ctx,cfg->size,false,true):
                     payload_check(ctx,cfg->size,false,true);
     if (agree(fd,11,mode,rc)) return 2;
     usleep(50000);
     if (sender && op_signal) rc=vram_signal_check(ctx,cfg->size,false,true);
-    else rc=sender?0:(op_signal?signal_payload_check(ctx,cfg->size,true):
+    else rc=sender?0:(op_signal?signal_payload_check(ctx,cfg->size,false,true):
                                    payload_check(ctx,cfg->size,false,true));
     if (agree(fd,12,mode,rc)) return 2;
     pending=true;
@@ -426,13 +426,13 @@ static int experiment(perftest_context_t *ctx,perftest_config_t *cfg,bool create
     if (!sender) {
         uint64_t end=now_ms()+TIMEOUT_MS;
         do {
-            rc=op_signal?signal_payload_check(ctx,cfg->size,false):
+            rc=op_signal?signal_payload_check(ctx,cfg->size,true,false):
                          payload_check(ctx,cfg->size,true,false);
             if (!rc) break;
             usleep(1000);
         } while(now_ms()<end);
         if (rc) {
-            if (op_signal) signal_payload_check(ctx,cfg->size,true);
+            if (op_signal) signal_payload_check(ctx,cfg->size,true,true);
             else payload_check(ctx,cfg->size,true,true);
         }
     }
