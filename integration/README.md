@@ -51,3 +51,7 @@ integration/
 - 本分支没有在目标机硬件上运行最终验证；`VERIFY_ALL.md` 明确区分了已完成的离线/编译验证与仍需目标机确认的项目。
 - `quiet`/`flush` 的 settle-spin 是上游在目标机上验证过的正确性 workaround，但带明显性能开销和待清理的重复代码；详见 `MODIFICATION_REVIEW.md`。
 - 集成分支不修改 `main`、`feat/put`、`feat/put_value` 或现有 `feat/*` 分支；新验证结果和后续修改请落在 integration 分支的新提交上。
+
+## UCCL-EP backend adapter
+
+`uccl_ep_backend/`（仓库根目录）在已验证原语之上提供 UCCL-EP low-latency 设备适配层和 MoE dispatch/combine 双机探针；说明与边界见 [`uccl_ep_backend/README.md`](../uccl_ep_backend/README.md)。

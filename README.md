@@ -33,3 +33,9 @@ bash build.sh test
 ```
 
 真正编译和运行还需要目标鲲鹏/沐曦/UB 环境及匹配的软件栈，具体前置条件和命令见上述实验文档。实验分支不会自动安装或加载内核模块。
+
+## UCCL-EP backend adapter（feat/uccl-ep-adapter）
+
+本分支新增 [`uccl_ep_backend/`](uccl_ep_backend/README.md)：基于已验证 UBGDA 原语的 UCCL-EP low-latency 设备适配层（`put_nbi_warp` / `atomic_nonfetch_add` / `quiet` 语义）与双机 MoE dispatch/combine 验收探针。`put_tail_add` 仍受固件能力位阻塞，MoE 路径使用已 PASS 的 `put + signal_add` 组合并显式保证 payload→计数顺序。
+
+该目录目前是可独立目标机验证的适配层与探针，不是完整 `uccl.ep.Buffer` Python 集成；构建、运行命令、PASS 标记和未验证边界见 [`uccl_ep_backend/README.md`](uccl_ep_backend/README.md)。
